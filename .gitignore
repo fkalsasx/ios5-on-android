@@ -1,0 +1,17 @@
+# Never commit proprietary Apple firmware, keys, NAND/NOR images, or VM snapshots!
+*.ipsw
+*.img3
+*.dmg
+*.snap
+*.pages
+*.bin
+*.rom
+*.plist
+*.json
+ios5-n90/
+ios5-n90-live/
+ios5-n90-snap/
+overlay/
+*.log
+*.err
+*.sock

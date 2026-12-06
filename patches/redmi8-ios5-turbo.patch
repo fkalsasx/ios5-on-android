@@ -1,0 +1,2566 @@
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index e8c684d..e00dea6 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -288,6 +288,36 @@ static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
+     }
+ }
+ 
++#define TLB_WBLOOM_BITS 4096u
++#define TLB_WBLOOM_WORDS (TLB_WBLOOM_BITS / 64u)
++#define TLB_WBLOOM_MAX_CPUS 8
++
++typedef struct CPUTLBWriteBloom {
++    uint32_t n_writable;
++    uint64_t bits[TLB_WBLOOM_WORDS];
++} CPUTLBWriteBloom;
++
++static CPUTLBWriteBloom tlb_wbloom[TLB_WBLOOM_MAX_CPUS][NB_MMU_MODES];
++static CPUTLBWriteBloom tlb_wbloom_parked[TLB_WBLOOM_MAX_CPUS];
++
++static inline void tlb_wbloom_clear(CPUTLBWriteBloom *wb)
++{
++    if (wb->n_writable) {
++        wb->n_writable = 0;
++        memset(wb->bits, 0, sizeof(wb->bits));
++    }
++}
++
++static inline void tlb_wbloom_add(CPUState *cpu, int mmu_idx, uintptr_t host)
++{
++    if ((unsigned)cpu->cpu_index < TLB_WBLOOM_MAX_CPUS) {
++        CPUTLBWriteBloom *wb = &tlb_wbloom[cpu->cpu_index][mmu_idx];
++        size_t bit = (host >> TARGET_PAGE_BITS) & (TLB_WBLOOM_BITS - 1);
++        wb->n_writable++;
++        wb->bits[bit >> 6] |= 1ull << (bit & 63);
++    }
++}
++
+ static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast)
+ {
+     desc->n_used_entries = 0;
+@@ -307,6 +337,9 @@ static void tlb_flush_one_mmuidx_locked(CPUState *cpu, int mmu_idx,
+ 
+     tlb_mmu_resize_locked(desc, fast, now);
+     tlb_mmu_flush_locked(desc, fast);
++    if ((unsigned)cpu->cpu_index < TLB_WBLOOM_MAX_CPUS) {
++        tlb_wbloom_clear(&tlb_wbloom[cpu->cpu_index][mmu_idx]);
++    }
+ }
+ 
+ static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now)
+@@ -435,6 +468,9 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+     }
+     if (cpu->tlb_parked->mmu_idx >= 0 && (asked >> cpu->tlb_parked->mmu_idx) & 1) {
+         cpu->tlb_parked->valid = false;
++        if ((unsigned)cpu->cpu_index < TLB_WBLOOM_MAX_CPUS) {
++            tlb_wbloom_clear(&tlb_wbloom_parked[cpu->cpu_index]);
++        }
+     }
+ 
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+@@ -712,6 +748,11 @@ static void tlb_park_locked(CPUState *cpu, int idx, uint64_t from, uint64_t key)
+     *cpu_tlb_fast(cpu, idx) = p->f;
+     p->d = d;
+     p->f = f;
++    if ((unsigned)cpu->cpu_index < TLB_WBLOOM_MAX_CPUS) {
++        CPUTLBWriteBloom tmp = tlb_wbloom[cpu->cpu_index][idx];
++        tlb_wbloom[cpu->cpu_index][idx] = tlb_wbloom_parked[cpu->cpu_index];
++        tlb_wbloom_parked[cpu->cpu_index] = tmp;
++    }
+     p->mmu_idx = idx;
+     p->key = from;
+     p->valid = true;
+@@ -1122,9 +1163,24 @@ static inline void copy_tlb_helper_locked(CPUTLBEntry *d, const CPUTLBEntry *s)
+ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
+ {
+     int mmu_idx;
++    bool use_wb = ((unsigned)cpu->cpu_index < TLB_WBLOOM_MAX_CPUS);
++    bool single_page = ((start & ~TARGET_PAGE_MASK) == 0 &&
++                        length <= TARGET_PAGE_SIZE);
++    size_t bit = (start >> TARGET_PAGE_BITS) & (TLB_WBLOOM_BITS - 1);
++    uint64_t bit_mask = 1ull << (bit & 63);
++    size_t bit_word = bit >> 6;
+ 
+     qemu_spin_lock(&cpu->neg.tlb.c.lock);
+     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
++        if (use_wb) {
++            const CPUTLBWriteBloom *wb = &tlb_wbloom[cpu->cpu_index][mmu_idx];
++            if (!wb->n_writable) {
++                continue;
++            }
++            if (single_page && !(wb->bits[bit_word] & bit_mask)) {
++                continue;
++            }
++        }
+         CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
+         CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
+         unsigned int n = tlb_n_entries(fast);
+@@ -1141,14 +1197,89 @@ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
+         }
+     }
+     if (cpu->tlb_parked->valid) {
++        const CPUTLBWriteBloom *wb = use_wb ? &tlb_wbloom_parked[cpu->cpu_index] : NULL;
++        if (!wb || (wb->n_writable && (!single_page || (wb->bits[bit_word] & bit_mask)))) {
++            CPUTLBParked *p = cpu->tlb_parked;
++            unsigned int n = tlb_n_entries(&p->f);
++
++            for (unsigned int i = 0; i < n; i++) {
++                tlb_reset_dirty_range_locked(&p->d.fulltlb[i], &p->f.table[i], start, length);
++            }
++            for (unsigned int i = 0; i < CPU_VTLB_SIZE; i++) {
++                tlb_reset_dirty_range_locked(&p->d.vfulltlb[i], &p->d.vtable[i], start, length);
++            }
++        }
++    }
++    qemu_spin_unlock(&cpu->neg.tlb.c.lock);
++}
++
++static inline void tlb_reset_dirty_runs_locked(CPUTLBEntryFull *full,
++                                               CPUTLBEntry *ent,
++                                               const TLBDirtyHostRun *runs,
++                                               size_t nruns,
++                                               uintptr_t min_start,
++                                               uintptr_t span)
++{
++    const uintptr_t addr = ent->addr_write;
++    int flags = addr | full->slow_flags[MMU_DATA_STORE];
++
++    flags &= TLB_INVALID_MASK | TLB_MMIO | TLB_DISCARD_WRITE | TLB_NOTDIRTY;
++    if (flags == 0) {
++        uintptr_t host = (addr & TARGET_PAGE_MASK) + ent->addend;
++        if ((host - min_start) < span) {
++            size_t lo = 0, hi = nruns;
++            while (lo < hi) {
++                size_t mid = lo + ((hi - lo) >> 1);
++                if (runs[mid].start <= host) {
++                    lo = mid + 1;
++                } else {
++                    hi = mid;
++                }
++            }
++            if (lo > 0 && (host - runs[lo - 1].start) < runs[lo - 1].length) {
++                qatomic_set(&ent->addr_write, addr | TLB_NOTDIRTY);
++            }
++        }
++    }
++}
++
++void tlb_reset_dirty_runs(CPUState *cpu, const TLBDirtyHostRun *runs,
++                          size_t nruns, uintptr_t min_start, uintptr_t span)
++{
++    int mmu_idx;
++    bool use_wb = ((unsigned)cpu->cpu_index < TLB_WBLOOM_MAX_CPUS);
++
++    qemu_spin_lock(&cpu->neg.tlb.c.lock);
++    for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
++        if (use_wb && !tlb_wbloom[cpu->cpu_index][mmu_idx].n_writable) {
++            continue;
++        }
++        CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
++        CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
++        unsigned int n = tlb_n_entries(fast);
++        unsigned int i;
++
++        for (i = 0; i < n; i++) {
++            tlb_reset_dirty_runs_locked(&desc->fulltlb[i], &fast->table[i],
++                                        runs, nruns, min_start, span);
++        }
++        for (i = 0; i < CPU_VTLB_SIZE; i++) {
++            tlb_reset_dirty_runs_locked(&desc->vfulltlb[i], &desc->vtable[i],
++                                        runs, nruns, min_start, span);
++        }
++    }
++    if (cpu->tlb_parked->valid &&
++        (!use_wb || tlb_wbloom_parked[cpu->cpu_index].n_writable)) {
+         CPUTLBParked *p = cpu->tlb_parked;
+         unsigned int n = tlb_n_entries(&p->f);
+ 
+         for (unsigned int i = 0; i < n; i++) {
+-            tlb_reset_dirty_range_locked(&p->d.fulltlb[i], &p->f.table[i], start, length);
++            tlb_reset_dirty_runs_locked(&p->d.fulltlb[i], &p->f.table[i],
++                                        runs, nruns, min_start, span);
+         }
+         for (unsigned int i = 0; i < CPU_VTLB_SIZE; i++) {
+-            tlb_reset_dirty_range_locked(&p->d.vfulltlb[i], &p->d.vtable[i], start, length);
++            tlb_reset_dirty_runs_locked(&p->d.vfulltlb[i], &p->d.vtable[i],
++                                        runs, nruns, min_start, span);
+         }
+     }
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+@@ -1396,6 +1527,9 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
+                     MMU_DATA_STORE, prot & PAGE_WRITE);
+ 
+     copy_tlb_helper_locked(te, &tn);
++    if (is_ram && (prot & PAGE_WRITE) && !section->readonly) {
++        tlb_wbloom_add(cpu, mmu_idx, addend);
++    }
+     tlb_n_used_entries_inc(cpu, mmu_idx);
+     qemu_spin_unlock(&tlb->c.lock);
+ }
+diff --git a/accel/tcg/tlb-bounds.h b/accel/tcg/tlb-bounds.h
+index f83d9ac..4f1c602 100644
+--- a/accel/tcg/tlb-bounds.h
++++ b/accel/tcg/tlb-bounds.h
+@@ -6,8 +6,8 @@
+ #ifndef ACCEL_TCG_TLB_BOUNDS_H
+ #define ACCEL_TCG_TLB_BOUNDS_H
+ 
+-#define CPU_TLB_DYN_MIN_BITS 6
++#define CPU_TLB_DYN_MIN_BITS 10
+ #define CPU_TLB_DYN_MAX_BITS (32 - TARGET_PAGE_BITS)
+-#define CPU_TLB_DYN_DEFAULT_BITS 8
++#define CPU_TLB_DYN_DEFAULT_BITS 11
+ 
+ #endif /* ACCEL_TCG_TLB_BOUNDS_H */
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index b6ea824..fbcfef8 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -717,6 +717,13 @@ void tcg_switch_jmp_cache(CPUState *cpu, uint64_t key)
+     }
+     bank = jc->bank;
+     epoch = qatomic_read(&bank->epoch);
++    {
++        int cur = jc - bank->cache;
++        if (likely(bank->used[cur] && bank->key[cur] == key && jc->epoch == epoch)) {
++            bank->used[cur] = ++bank->clock;
++            return;
++        }
++    }
+     for (i = 0; i < TB_JMP_CACHE_CONTEXTS; i++) {
+         if (bank->used[i] && bank->key[i] == key) {
+             break;
+diff --git a/block/file-posix.c b/block/file-posix.c
+index 011f0aa..b82104e 100644
+--- a/block/file-posix.c
++++ b/block/file-posix.c
+@@ -68,6 +68,7 @@
+ #include <sys/ioctl.h>
+ #include <sys/param.h>
+ #include <sys/syscall.h>
++#include <sys/sysmacros.h>
+ #include <sys/vfs.h>
+ #if defined(CONFIG_BLKZONED)
+ #include <linux/blkzoned.h>
+@@ -1231,7 +1232,7 @@ static int hdev_get_max_hw_transfer(int fd, struct stat *st)
+ /*
+  * Get a sysfs attribute value as character string.
+  */
+-#ifdef CONFIG_LINUX
++#if defined(CONFIG_LINUX) || defined(__linux__)
+ static int get_sysfs_str_val(struct stat *st, const char *attribute,
+                              char **val) {
+     g_autofree char *sysfspath = NULL;
+@@ -1282,7 +1283,7 @@ static int get_sysfs_zoned_model(struct stat *st, BlockZoneModel *zoned)
+ }
+ #endif /* defined(CONFIG_BLKZONED) */
+ 
+-#ifdef CONFIG_LINUX
++#if defined(CONFIG_LINUX) || defined(__linux__)
+ /*
+  * Get a sysfs attribute value as a long integer.
+  */
+@@ -2116,7 +2117,7 @@ static int handle_aiocb_write_zeroes_unmap(void *opaque)
+     return handle_aiocb_write_zeroes(aiocb);
+ }
+ 
+-#ifndef HAVE_COPY_FILE_RANGE
++#if !defined(HAVE_COPY_FILE_RANGE) || defined(__ANDROID__)
+ #ifndef EMSCRIPTEN
+ static
+ #endif
+@@ -4371,6 +4372,7 @@ hdev_co_ioctl(BlockDriverState *bs, unsigned long int req, void *buf)
+         return ret;
+     }
+ 
++#ifdef CONFIG_LINUX
+     if (req == SG_IO && s->pr_mgr) {
+         struct sg_io_hdr *io_hdr = buf;
+         if (io_hdr->cmdp[0] == PERSISTENT_RESERVE_OUT ||
+@@ -4379,6 +4381,7 @@ hdev_co_ioctl(BlockDriverState *bs, unsigned long int req, void *buf)
+                                       s->fd, io_hdr);
+         }
+     }
++#endif
+ 
+     acb = (RawPosixAIOData) {
+         .bs         = bs,
+diff --git a/fpu/softfloat.c b/fpu/softfloat.c
+index fafc7c0..6db61a3 100644
+--- a/fpu/softfloat.c
++++ b/fpu/softfloat.c
+@@ -236,6 +236,20 @@ static inline bool can_use_fpu(const float_status *s)
+                   s->float_rounding_mode == float_round_nearest_even);
+ }
+ 
++#if defined(__aarch64__) && !QEMU_NO_HARDFLOAT
++static inline bool f32_fast_normal_or_zero(float32 x)
++{
++    uint32_t e = (x >> 23) & 0xffu;
++    return (e != 0xffu) && (e != 0u || (x << 1) == 0u);
++}
++
++static inline bool f64_fast_normal_or_zero(float64 x)
++{
++    uint64_t e = (x >> 52) & 0x7ffu;
++    return (e != 0x7ffu) && (e != 0u || (x << 1) == 0u);
++}
++#endif
++
+ /*
+  * Hardfloat generation functions. Each operation can have two flavors:
+  * either using softfloat primitives (e.g. float32_is_zero_or_normal) for
+@@ -2187,24 +2201,64 @@ static float64 float64_addsub(float64 a, float64 b, float_status *s,
+ float32 QEMU_FLATTEN
+ float32_add(float32 a, float32 b, float_status *s)
+ {
++#if defined(__aarch64__) && !QEMU_NO_HARDFLOAT
++    if (likely(s->float_rounding_mode == float_round_nearest_even &&
++               f32_fast_normal_or_zero(a) && f32_fast_normal_or_zero(b))) {
++        union_float32 ua = { .s = a }, ub = { .s = b }, ur;
++        ur.h = ua.h + ub.h;
++        if (likely(f32_fast_normal_or_zero(ur.s))) {
++            return ur.s;
++        }
++    }
++#endif
+     return float32_addsub(a, b, s, hard_f32_add, soft_f32_add);
+ }
+ 
+ float32 QEMU_FLATTEN
+ float32_sub(float32 a, float32 b, float_status *s)
+ {
++#if defined(__aarch64__) && !QEMU_NO_HARDFLOAT
++    if (likely(s->float_rounding_mode == float_round_nearest_even &&
++               f32_fast_normal_or_zero(a) && f32_fast_normal_or_zero(b))) {
++        union_float32 ua = { .s = a }, ub = { .s = b }, ur;
++        ur.h = ua.h - ub.h;
++        if (likely(f32_fast_normal_or_zero(ur.s))) {
++            return ur.s;
++        }
++    }
++#endif
+     return float32_addsub(a, b, s, hard_f32_sub, soft_f32_sub);
+ }
+ 
+ float64 QEMU_FLATTEN
+ float64_add(float64 a, float64 b, float_status *s)
+ {
++#if defined(__aarch64__) && !QEMU_NO_HARDFLOAT
++    if (likely(s->float_rounding_mode == float_round_nearest_even &&
++               f64_fast_normal_or_zero(a) && f64_fast_normal_or_zero(b))) {
++        union_float64 ua = { .s = a }, ub = { .s = b }, ur;
++        ur.h = ua.h + ub.h;
++        if (likely(f64_fast_normal_or_zero(ur.s))) {
++            return ur.s;
++        }
++    }
++#endif
+     return float64_addsub(a, b, s, hard_f64_add, soft_f64_add);
+ }
+ 
+ float64 QEMU_FLATTEN
+ float64_sub(float64 a, float64 b, float_status *s)
+ {
++#if defined(__aarch64__) && !QEMU_NO_HARDFLOAT
++    if (likely(s->float_rounding_mode == float_round_nearest_even &&
++               f64_fast_normal_or_zero(a) && f64_fast_normal_or_zero(b))) {
++        union_float64 ua = { .s = a }, ub = { .s = b }, ur;
++        ur.h = ua.h - ub.h;
++        if (likely(f64_fast_normal_or_zero(ur.s))) {
++            return ur.s;
++        }
++    }
++#endif
+     return float64_addsub(a, b, s, hard_f64_sub, soft_f64_sub);
+ }
+ 
+@@ -2350,6 +2404,16 @@ static double hard_f64_mul(double a, double b)
+ float32 QEMU_FLATTEN
+ float32_mul(float32 a, float32 b, float_status *s)
+ {
++#if defined(__aarch64__) && !QEMU_NO_HARDFLOAT
++    if (likely(s->float_rounding_mode == float_round_nearest_even &&
++               f32_fast_normal_or_zero(a) && f32_fast_normal_or_zero(b))) {
++        union_float32 ua = { .s = a }, ub = { .s = b }, ur;
++        ur.h = ua.h * ub.h;
++        if (likely(f32_fast_normal_or_zero(ur.s))) {
++            return ur.s;
++        }
++    }
++#endif
+     return float32_gen2(a, b, s, hard_f32_mul, soft_f32_mul,
+                         f32_is_zon2, f32_addsubmul_post, GEN2_MUL);
+ }
+@@ -2357,6 +2421,16 @@ float32_mul(float32 a, float32 b, float_status *s)
+ float64 QEMU_FLATTEN
+ float64_mul(float64 a, float64 b, float_status *s)
+ {
++#if defined(__aarch64__) && !QEMU_NO_HARDFLOAT
++    if (likely(s->float_rounding_mode == float_round_nearest_even &&
++               f64_fast_normal_or_zero(a) && f64_fast_normal_or_zero(b))) {
++        union_float64 ua = { .s = a }, ub = { .s = b }, ur;
++        ur.h = ua.h * ub.h;
++        if (likely(f64_fast_normal_or_zero(ur.s))) {
++            return ur.s;
++        }
++    }
++#endif
+     return float64_gen2(a, b, s, hard_f64_mul, soft_f64_mul,
+                         f64_is_zon2, f64_addsubmul_post, GEN2_MUL);
+ }
+@@ -2758,6 +2832,17 @@ static bool f64_div_post(union_float64 a, union_float64 b)
+ float32 QEMU_FLATTEN
+ float32_div(float32 a, float32 b, float_status *s)
+ {
++#if defined(__aarch64__) && !QEMU_NO_HARDFLOAT
++    if (likely(s->float_rounding_mode == float_round_nearest_even &&
++               f32_fast_normal_or_zero(a) && f32_fast_normal_or_zero(b) &&
++               (b << 1) != 0u)) {
++        union_float32 ua = { .s = a }, ub = { .s = b }, ur;
++        ur.h = ua.h / ub.h;
++        if (likely(f32_fast_normal_or_zero(ur.s))) {
++            return ur.s;
++        }
++    }
++#endif
+     return float32_gen2(a, b, s, hard_f32_div, soft_f32_div,
+                         f32_div_pre, f32_div_post, GEN2_NONE);
+ }
+@@ -2765,6 +2850,17 @@ float32_div(float32 a, float32 b, float_status *s)
+ float64 QEMU_FLATTEN
+ float64_div(float64 a, float64 b, float_status *s)
+ {
++#if defined(__aarch64__) && !QEMU_NO_HARDFLOAT
++    if (likely(s->float_rounding_mode == float_round_nearest_even &&
++               f64_fast_normal_or_zero(a) && f64_fast_normal_or_zero(b) &&
++               (b << 1) != 0ull)) {
++        union_float64 ua = { .s = a }, ub = { .s = b }, ur;
++        ur.h = ua.h / ub.h;
++        if (likely(f64_fast_normal_or_zero(ur.s))) {
++            return ur.s;
++        }
++    }
++#endif
+     return float64_gen2(a, b, s, hard_f64_div, soft_f64_div,
+                         f64_div_pre, f64_div_post, GEN2_NONE);
+ }
+diff --git a/hw/arm/gles-host-angle-gl.h b/hw/arm/gles-host-angle-gl.h
+index e89211b..b6879e4 100644
+--- a/hw/arm/gles-host-angle-gl.h
++++ b/hw/arm/gles-host-angle-gl.h
+@@ -8,6 +8,7 @@
+     F(eglCreatePbufferSurface) \
+     F(eglDestroyContext) \
+     F(eglDestroySurface) \
++    F(eglGetDisplay) \
+     F(eglGetProcAddress) \
+     F(eglInitialize) \
+     F(eglMakeCurrent) \
+@@ -221,6 +222,7 @@ GLES_ANGLE_FUNCTIONS(GLES_ANGLE_DECLARE)
+ #define eglCreatePbufferSurface (*gles_angle_fn_eglCreatePbufferSurface)
+ #define eglDestroyContext (*gles_angle_fn_eglDestroyContext)
+ #define eglDestroySurface (*gles_angle_fn_eglDestroySurface)
++#define eglGetDisplay (*gles_angle_fn_eglGetDisplay)
+ #define eglGetProcAddress (*gles_angle_fn_eglGetProcAddress)
+ #define eglInitialize (*gles_angle_fn_eglInitialize)
+ #define eglMakeCurrent (*gles_angle_fn_eglMakeCurrent)
+diff --git a/hw/arm/gles-host-angle.c.inc b/hw/arm/gles-host-angle.c.inc
+index 8399525..ab9e04a 100644
+--- a/hw/arm/gles-host-angle.c.inc
++++ b/hw/arm/gles-host-angle.c.inc
+@@ -63,7 +63,10 @@ typedef struct GLESAngleContext {
+     GHashTable *tex_meta;   /* (name << 4) | lvl -> GLESAngleTexMeta*, for ES snapshot readback */
+ } *CGLContextObj;
+ static EGLDisplay angle_display = EGL_NO_DISPLAY;
+-static EGLConfig angle_config;
++static EGLConfig angle_config_es1;
++static EGLConfig angle_config_es2;
++static bool angle_has_es1_config;
++static bool angle_has_es2_config;
+ static __thread CGLContextObj angle_current;
+ 
+ #ifdef _WIN32
+@@ -86,7 +89,7 @@ static bool gles_angle_load(void)
+ {
+     static int loaded = -1;
+     if (loaded >= 0) return loaded;
+-    GLESAngleLib egl = NULL, gles = NULL;
++    GLESAngleLib egl = NULL, gles = NULL, gles1 = NULL;
+ #ifdef _WIN32
+     char exe_dir[MAX_PATH] = "";
+     DWORD n = GetModuleFileNameA(NULL, exe_dir, sizeof(exe_dir));
+@@ -113,11 +116,17 @@ static bool gles_angle_load(void)
+     };
+     const char *egl_name = "libEGL.dylib", *gles_name = "libGLESv2.dylib";
+ #else
++    const char *env_dir = getenv("IT_EGL_DIR");
+     const char *dirs[] = {
++        (env_dir && env_dir[0]) ? env_dir : NULL,
+ #ifdef GLES_ANGLE_DIR
+         GLES_ANGLE_DIR,
+ #endif
+         "",
++#if defined(__ANDROID__)
++        "/system/lib64",
++        "/vendor/lib64/egl",
++#endif
+     };
+     const char *egl_name = "libEGL.so", *gles_name = "libGLESv2.so";
+ #endif
+@@ -128,17 +137,74 @@ static bool gles_angle_load(void)
+         if (egl) gles_angle_lib_close(egl);
+         if (gles) gles_angle_lib_close(gles);
+         egl = gles_angle_lib_open(e);
++#if !defined(_WIN32) && !defined(__APPLE__)
++        if (!egl && !dirs[i][0]) egl = gles_angle_lib_open("libEGL.so.1");
++#endif
+         gles = egl ? gles_angle_lib_open(g) : NULL;
++#if !defined(_WIN32) && !defined(__APPLE__)
++        if (egl && !gles && !dirs[i][0]) gles = gles_angle_lib_open("libGLESv2.so.2");
++#endif
++    }
++#if !defined(_WIN32) && !defined(__APPLE__)
++    /* Native Linux/Android EGL splits ES 1.1 fixed-function into libGLESv1_CM. */
++    if (egl) {
++        if (env_dir && env_dir[0]) {
++            g_autofree char *g1 = g_strdup_printf("%s/libGLESv1_CM.so", env_dir);
++            gles1 = gles_angle_lib_open(g1);
++        }
++        if (!gles1) gles1 = gles_angle_lib_open("libGLESv1_CM.so");
++        if (!gles1) gles1 = gles_angle_lib_open("libGLESv1_CM.so.1");
++#if defined(__ANDROID__)
++        if (!gles1) gles1 = gles_angle_lib_open("/system/lib64/libGLESv1_CM.so");
++#endif
++    }
++#endif
++    loaded = egl && (gles || gles1);
++    if (loaded) {
++        gles_angle_fn_eglGetProcAddress = gles_angle_lib_sym(egl, "eglGetProcAddress");
+     }
+-    loaded = egl && gles;
+ #define GLES_ANGLE_LOAD(name) \
+-    if (loaded && !(gles_angle_fn_##name = gles_angle_lib_sym(#name[0] == 'e' ? egl : gles, #name))) { \
+-        fprintf(stderr, "[gles-angle] no %s in ANGLE\n", #name); \
+-        loaded = 0; \
++    if (loaded) { \
++        void *sym = (#name[0] == 'e') ? gles_angle_lib_sym(egl, #name) : NULL; \
++        if (!sym && gles) sym = gles_angle_lib_sym(gles, #name); \
++        if (!sym && gles1) sym = gles_angle_lib_sym(gles1, #name); \
++        if (!sym && gles_angle_fn_eglGetProcAddress) sym = (void *)gles_angle_fn_eglGetProcAddress(#name); \
++        gles_angle_fn_##name = sym; \
++        if (!sym) { \
++            fprintf(stderr, "[gles-angle] optional/missing symbol: %s\n", #name); \
++        } \
+     }
+     GLES_ANGLE_FUNCTIONS(GLES_ANGLE_LOAD)
+ #undef GLES_ANGLE_LOAD
+-    if (!loaded) fprintf(stderr, "[gles-angle] ANGLE is not available: %s\n", egl && gles ? "entry points" : gles_angle_lib_err());
++    /* Fallback aliases for OES FBO/RBO/Mipmap entry points on native Linux/Android EGL */
++    if (loaded) {
++#define GLES_ANGLE_OES_ALIAS(core, oes) \
++        if (!gles_angle_fn_##oes) gles_angle_fn_##oes = (void *)gles_angle_fn_##core; \
++        if (!gles_angle_fn_##core) gles_angle_fn_##core = (void *)gles_angle_fn_##oes;
++        GLES_ANGLE_OES_ALIAS(glIsFramebuffer, glIsFramebufferOES)
++        GLES_ANGLE_OES_ALIAS(glIsRenderbuffer, glIsRenderbufferOES)
++        GLES_ANGLE_OES_ALIAS(glGenerateMipmap, glGenerateMipmapOES)
++        GLES_ANGLE_OES_ALIAS(glGenFramebuffers, glGenFramebuffersOES)
++        GLES_ANGLE_OES_ALIAS(glBindFramebuffer, glBindFramebufferOES)
++        GLES_ANGLE_OES_ALIAS(glFramebufferTexture2D, glFramebufferTexture2DOES)
++        GLES_ANGLE_OES_ALIAS(glGenRenderbuffers, glGenRenderbuffersOES)
++        GLES_ANGLE_OES_ALIAS(glBindRenderbuffer, glBindRenderbufferOES)
++        GLES_ANGLE_OES_ALIAS(glRenderbufferStorage, glRenderbufferStorageOES)
++        GLES_ANGLE_OES_ALIAS(glFramebufferRenderbuffer, glFramebufferRenderbufferOES)
++        GLES_ANGLE_OES_ALIAS(glCheckFramebufferStatus, glCheckFramebufferStatusOES)
++        GLES_ANGLE_OES_ALIAS(glDeleteFramebuffers, glDeleteFramebuffersOES)
++        GLES_ANGLE_OES_ALIAS(glDeleteRenderbuffers, glDeleteRenderbuffersOES)
++        GLES_ANGLE_OES_ALIAS(glGetRenderbufferParameteriv, glGetRenderbufferParameterivOES)
++        GLES_ANGLE_OES_ALIAS(glGetFramebufferAttachmentParameteriv, glGetFramebufferAttachmentParameterivOES)
++#undef GLES_ANGLE_OES_ALIAS
++    }
++    if (loaded && (!gles_angle_fn_eglGetDisplay || !gles_angle_fn_eglInitialize ||
++                   !gles_angle_fn_eglChooseConfig || !gles_angle_fn_eglCreateContext ||
++                   !gles_angle_fn_eglMakeCurrent || !gles_angle_fn_glDrawArrays)) {
++        fprintf(stderr, "[gles-angle] core EGL/GL entry points missing\n");
++        loaded = 0;
++    }
++    if (!loaded) fprintf(stderr, "[gles-angle] EGL/ANGLE is not available: %s\n", egl && (gles || gles1) ? "core entry points" : gles_angle_lib_err());
+     return loaded;
+ }
+ 
+@@ -186,17 +252,43 @@ static bool gles_angle_create(CGLContextObj share, bool es2, CGLContextObj *out)
+     if (!gles_angle_load()) return false;
+     if (angle_display == EGL_NO_DISPLAY) {
+         PFNEGLGETPLATFORMDISPLAYEXTPROC get = (void *)eglGetProcAddress("eglGetPlatformDisplayEXT");
+-        EGLint ca[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES_BIT | EGL_OPENGL_ES2_BIT,
+-                       EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
+-        EGLint count;
+-        if (!get) return false;
+-        angle_display = gles_angle_open_display(get);
+-        if (angle_display == EGL_NO_DISPLAY ||
+-            !eglBindAPI(EGL_OPENGL_ES_API) || !eglChooseConfig(angle_display, ca, &angle_config, 1, &count) || !count) {
++        EGLint ca_both[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES_BIT | EGL_OPENGL_ES2_BIT,
++                            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
++        EGLint ca_es1[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES_BIT,
++                           EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
++        EGLint ca_es2[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
++                           EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
++        EGLint count = 0;
++        if (get) {
++            angle_display = gles_angle_open_display(get);
++        }
++        if (angle_display == EGL_NO_DISPLAY) {
++            EGLDisplay d = eglGetDisplay(EGL_DEFAULT_DISPLAY);
++            if (d != EGL_NO_DISPLAY && eglInitialize(d, NULL, NULL)) {
++                angle_display = d;
++            }
++        }
++        if (angle_display == EGL_NO_DISPLAY || !eglBindAPI(EGL_OPENGL_ES_API)) {
++            angle_display = EGL_NO_DISPLAY;
++            return false;
++        }
++        if (eglChooseConfig(angle_display, ca_both, &angle_config_es2, 1, &count) && count > 0) {
++            angle_config_es1 = angle_config_es2;
++            angle_has_es1_config = true;
++            angle_has_es2_config = true;
++        } else {
++            count = 0;
++            angle_has_es2_config = eglChooseConfig(angle_display, ca_es2, &angle_config_es2, 1, &count) && count > 0;
++            count = 0;
++            angle_has_es1_config = eglChooseConfig(angle_display, ca_es1, &angle_config_es1, 1, &count) && count > 0;
++        }
++        if (!angle_has_es1_config && !angle_has_es2_config) {
+             angle_display = EGL_NO_DISPLAY;
+             return false;
+         }
+     }
++    EGLConfig cfg = es2 ? (angle_has_es2_config ? angle_config_es2 : angle_config_es1)
++                        : (angle_has_es1_config ? angle_config_es1 : angle_config_es2);
+     EGLint ctx[] = {EGL_CONTEXT_CLIENT_VERSION, es2 ? 3 : 1, EGL_NONE};
+     EGLint surface[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
+     CGLContextObj c = g_new0(struct GLESAngleContext, 1);
+@@ -205,12 +297,12 @@ static bool gles_angle_create(CGLContextObj share, bool es2, CGLContextObj *out)
+     c->rect_size = share ? g_hash_table_ref(share->rect_size) : g_hash_table_new(g_direct_hash, g_direct_equal);
+     c->tex_meta = share ? g_hash_table_ref(share->tex_meta)
+                         : g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+-    c->context = eglCreateContext(angle_display, angle_config, share ? share->context : EGL_NO_CONTEXT, ctx);
++    c->context = eglCreateContext(angle_display, cfg, share ? share->context : EGL_NO_CONTEXT, ctx);
+     if (c->context == EGL_NO_CONTEXT && es2) {
+         ctx[1] = 2;
+-        c->context = eglCreateContext(angle_display, angle_config, share ? share->context : EGL_NO_CONTEXT, ctx);
++        c->context = eglCreateContext(angle_display, cfg, share ? share->context : EGL_NO_CONTEXT, ctx);
+     }
+-    c->surface = eglCreatePbufferSurface(angle_display, angle_config, surface);
++    c->surface = eglCreatePbufferSurface(angle_display, cfg, surface);
+     if (c->context == EGL_NO_CONTEXT || c->surface == EGL_NO_SURFACE) {
+         if (c->context != EGL_NO_CONTEXT) eglDestroyContext(angle_display, c->context);
+         if (c->surface != EGL_NO_SURFACE) eglDestroySurface(angle_display, c->surface);
+@@ -376,23 +468,63 @@ static void gles_angle_get_clip_plane(GLenum plane, double *value)
+ }
+ #define glGetClipPlane gles_angle_get_clip_plane
+ 
+-/* APPLE_fence is NV_fence with every fence set to "all completed". An object other than a fence
+- * is never pending: the executor copies the guest's texels and arrays into the host at each call,
+- * so the guest may always reuse the memory it named. */
++/* APPLE_fence is NV_fence with every fence set to "all completed", plus a safe software
++ * fallback when the host EGL/GLES driver does not expose GL_NV_fence (e.g. Mesa / Adreno). */
++#ifndef GL_ALL_COMPLETED_NV
++#define GL_ALL_COMPLETED_NV 0x84F2
++#endif
++#ifndef GL_BGRA_EXT
++#define GL_BGRA_EXT 0x80E1
++#endif
+ #define GL_FENCE_APPLE 0x8A0B
+-#define glGenFencesAPPLE glGenFencesNV
+-#define glDeleteFencesAPPLE glDeleteFencesNV
+-#define glSetFenceAPPLE(fence) glSetFenceNV(fence, GL_ALL_COMPLETED_NV)
+-#define glIsFenceAPPLE glIsFenceNV
+-#define glTestFenceAPPLE glTestFenceNV
+-#define glFinishFenceAPPLE glFinishFenceNV
++static GLuint gles_angle_next_soft_fence = 1;
++static void gles_angle_GenFencesAPPLE(GLsizei n, GLuint *fences)
++{
++    if (gles_angle_fn_glGenFencesNV) {
++        gles_angle_fn_glGenFencesNV(n, fences);
++        return;
++    }
++    for (GLsizei i = 0; i < n; i++) {
++        fences[i] = gles_angle_next_soft_fence++;
++        if (!gles_angle_next_soft_fence) gles_angle_next_soft_fence = 1;
++    }
++}
++static void gles_angle_DeleteFencesAPPLE(GLsizei n, const GLuint *fences)
++{
++    if (gles_angle_fn_glDeleteFencesNV) gles_angle_fn_glDeleteFencesNV(n, fences);
++}
++static void gles_angle_SetFenceAPPLE(GLuint fence)
++{
++    if (gles_angle_fn_glSetFenceNV) gles_angle_fn_glSetFenceNV(fence, GL_ALL_COMPLETED_NV);
++}
++static GLboolean gles_angle_IsFenceAPPLE(GLuint fence)
++{
++    if (gles_angle_fn_glIsFenceNV) return gles_angle_fn_glIsFenceNV(fence);
++    return fence != 0 ? GL_TRUE : GL_FALSE;
++}
++static GLboolean gles_angle_TestFenceAPPLE(GLuint fence)
++{
++    if (gles_angle_fn_glTestFenceNV) return gles_angle_fn_glTestFenceNV(fence);
++    return GL_TRUE;
++}
++static void gles_angle_FinishFenceAPPLE(GLuint fence)
++{
++    if (gles_angle_fn_glFinishFenceNV) gles_angle_fn_glFinishFenceNV(fence);
++    else if (gles_angle_fn_glFlush) gles_angle_fn_glFlush();
++}
++#define glGenFencesAPPLE gles_angle_GenFencesAPPLE
++#define glDeleteFencesAPPLE gles_angle_DeleteFencesAPPLE
++#define glSetFenceAPPLE gles_angle_SetFenceAPPLE
++#define glIsFenceAPPLE gles_angle_IsFenceAPPLE
++#define glTestFenceAPPLE gles_angle_TestFenceAPPLE
++#define glFinishFenceAPPLE gles_angle_FinishFenceAPPLE
+ static GLboolean glTestObjectAPPLE(GLenum object, GLuint name)
+ {
+-    return object == GL_FENCE_APPLE ? glTestFenceNV(name) : GL_TRUE;
++    return object == GL_FENCE_APPLE ? gles_angle_TestFenceAPPLE(name) : GL_TRUE;
+ }
+ static void glFinishObjectAPPLE(GLenum object, GLint name)
+ {
+-    if (object == GL_FENCE_APPLE) glFinishFenceNV(name);
++    if (object == GL_FENCE_APPLE) gles_angle_FinishFenceAPPLE((GLuint)name);
+ }
+ 
+ /*
+diff --git a/hw/arm/gles-host-snapshot.c.inc b/hw/arm/gles-host-snapshot.c.inc
+index ffab11b..6e00001 100644
+--- a/hw/arm/gles-host-snapshot.c.inc
++++ b/hw/arm/gles-host-snapshot.c.inc
+@@ -23,8 +23,8 @@
+  */
+ 
+ #define SNAP_MAGIC   0x534c4731u     /* "1GLS" */
+-#define SNAP_VERSION 8                /* 8: OES_matrix_palette; 7: surfaces' page lists; 3 to 7 load without them */
+-#define SNAP_SCAN_GAP 256            /* names probed past the last live one */
++#define SNAP_VERSION 9                /* 9: per-context FBOs in share groups; 8: OES_matrix_palette */
++#define SNAP_SCAN_GAP 4096           /* names probed past the last live one */
+ 
+ #ifdef GLES_HOST_ANGLE
+ #ifndef GL_POINT_SPRITE
+@@ -398,7 +398,9 @@ static void snap_apply_gl(const GLESCtxGL *s)
+     } else {
+         glStencilMask(s->stencil_wm);
+         glBlendFunc(s->blend_src_rgb, s->blend_dst_rgb);
+-        if (s->blend_eq_rgb) glBlendEquation(s->blend_eq_rgb);
++        /* Android's libGLESv1_CM dispatch table has NULL for core ES2 glBlendEquation;
++         * GL_FUNC_ADD is already ES 1.1's only default blend equation. */
++        if (s->blend_eq_rgb && s->blend_eq_rgb != GL_FUNC_ADD) glBlendEquation(s->blend_eq_rgb);
+     }
+ #else
+     glStencilMaskSeparate(GL_FRONT, s->stencil_wm);
+@@ -735,6 +737,13 @@ static void snap_put_textures(SnapW *w)
+  * anything else (compressed, host-private) comes back as RGBA. */
+ static GLint snap_texture_ifmt(GLint ifmt)
+ {
++#ifdef GLES_HOST_ANGLE
++    /* snap_get_textures always uploads GL_RGBA/GL_UNSIGNED_BYTE; OpenGL ES 3.2
++     * rejects mismatched sized formats (e.g. GL_RGB8/GL_ALPHA8 with GL_RGBA),
++     * leaving the texture unallocated and breaking FBO completeness (0x8cd7). */
++    (void)ifmt;
++    return GL_RGBA;
++#else
+     switch (ifmt) {
+     case GL_RGBA: case GL_RGB: case GL_ALPHA: case GL_LUMINANCE:
+     case GL_LUMINANCE_ALPHA: case GL_RGBA8: case GL_RGB8: case GL_ALPHA8:
+@@ -743,6 +752,7 @@ static GLint snap_texture_ifmt(GLint ifmt)
+     default:
+         return GL_RGBA;
+     }
++#endif
+ }
+ 
+ static void snap_get_textures(SnapR *r)
+@@ -875,7 +885,12 @@ static void snap_get_framebuffers(SnapR *r)
+         for (unsigned k = 0; k < ARRAY_SIZE(snap_attachments); k++) {
+             GLint type = sr32(r), obj = sr32(r), lvl = sr32(r), target = sr32(r);
+             if (type == GL_TEXTURE) {
++#ifdef GLES_HOST_ANGLE
++                GLenum att_target = (target == GL_TEXTURE_RECTANGLE_ARB) ? GL_TEXTURE_2D : target;
++                glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, snap_attachments[k], att_target, obj, lvl);
++#else
+                 glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, snap_attachments[k], target, obj, lvl);
++#endif
+             } else if (type == GL_RENDERBUFFER_EXT) {
+                 glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, snap_attachments[k],
+                                              GL_RENDERBUFFER_EXT, obj);
+@@ -1446,6 +1461,7 @@ static void snap_put_context(SnapW *w, uint32_t handle, GLESHost *h, bool object
+     snap_capture_gl(&s);
+     swbytes(w, &s, sizeof(s));
+     if (objects) snap_put_objects(w);
++    else snap_put_framebuffers(w);   /* FBOs are per-context (unshared) in OpenGL ES */
+     snap_apply_gl(&s);               /* the object scan moved bindings */
+ }
+ 
+@@ -1600,6 +1616,7 @@ static bool gles_snapshot_load(const uint8_t *p, size_t n)
+         h->iosurface = false;
+         if (!handle) qatomic_inc(&gles_live_contexts);
+         if (objects) snap_get_objects(&r);
++        else if (version >= 9) snap_get_framebuffers(&r);
+         snap_apply_gl(&s);
+         snap_restore_queries(h);
+     }
+diff --git a/hw/arm/gles-host.c b/hw/arm/gles-host.c
+index 811c097..81986f6 100644
+--- a/hw/arm/gles-host.c
++++ b/hw/arm/gles-host.c
+@@ -738,6 +738,8 @@ typedef struct {
+     uint32_t glsl_next;
+     GHashTable *uloc;
+     GHashTable *fetch_programs;
++    uint8_t tex_units_touched;  /* bitmask of texture units touched via glActiveTexture (bit 0 always checked) */
++    GLint max_tex_units;        /* cached GL_MAX_TEXTURE_UNITS / GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS */
+ } GLESHost;
+ 
+ /* A boot on ANGLE (gl-renderer=angle, gles_host_class_init): this file's entry points forward to its
+@@ -4254,7 +4256,13 @@ static int gles_present_to_surface(CPUState *cpu, uint32_t base, uint32_t stride
+         /* Same as the panel present above: read the drawable, not whichever
+          * offscreen target the guest left bound. */
+         glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, gh.fbo);
++#if defined(GLES_HOST_EAGL) || defined(GLES_HOST_ANGLE)
++        /* glReadPixels implicitly synchronizes on the bound FBO; glFinish()
++         * beforehand causes a redundant full-pipeline stall on tile-based GPUs. */
++        glFlush();
++#else
+         glFinish();
++#endif
+ 
+         /*
+          * Ask GL for the byte order the destination wants instead of reading
+@@ -4288,14 +4296,13 @@ static int gles_present_to_surface(CPUState *cpu, uint32_t base, uint32_t stride
+          * apart measures the host's mood, not the change.
+          */
+         if (bpp == 4 && bgra && gles_swizzle) {
++            uint32_t *px = (uint32_t *)gh.readback;
+             uint32_t i, n = rw * rh;
+ 
+             for (i = 0; i < n; i++) {
+-                uint8_t *p = gh.readback + (size_t)i * 4;
+-                uint8_t r = p[0];
+-
+-                p[0] = p[2];
+-                p[2] = r;
++                uint32_t v = px[i];
++                px[i] = (v & 0xff00ff00u) | ((v & 0x00ff0000u) >> 16) |
++                        ((v & 0x000000ffu) << 16);
+             }
+         }
+ 
+@@ -5453,42 +5460,99 @@ static ram_addr_t gles_ram_block_end(ram_addr_t ram)
+     return end;
+ }
+ 
++/* Reusable grow-only scratch buffers for IOSurface upload/writeback (avoids
++ * 2.5 MiB mmap/munmap + 600 kernel page faults on every CoreAnimation frame). */
++static uint8_t *gles_up_scratch;
++static size_t gles_up_scratch_cap;
++static uint8_t *gles_wb_scratch;
++static size_t gles_wb_scratch_cap;
++
++static uint8_t *gles_scratch_buf(uint8_t **buf, size_t *cap, size_t need)
++{
++    if (need > *cap) {
++        *buf = g_realloc(*buf, need);
++        *cap = need;
++    }
++    return *buf;
++}
++
+ /* Whether any of `s`'s pages was written since its texture was uploaded. */
+ static bool gles_surface_changed(GLESSurface *s)
+ {
+     bool changed = !s->npages;
+ 
+-    for (unsigned i = 0, j; i < s->npages; i = j) {
+-        /* one bitmap scan per physically contiguous run, inside one RAM block: a clear may not cross one (the
+-         * guest can map DRAM's last page and the next block's first at consecutive addresses) */
+-        ram_addr_t end = gles_ram_block_end(s->pages[i]);
+-        for (j = i + 1; j < s->npages && s->pages[j] == s->pages[j - 1] + TARGET_PAGE_SIZE && s->pages[j] < end;
+-             j++) {
++    /* Fast path: check dirty flags without touching RCU / qemu_ram_block_from_host
++     * (which otherwise runs hundreds of times per draw call on scattered IOSurfaces). */
++    bool any_dirty = false;
++    for (unsigned i = 0; i < s->npages; i++) {
++        if (physical_memory_get_dirty_flag(s->pages[i], DIRTY_MEMORY_VGA)) {
++            any_dirty = true;
++            break;
+         }
+-        bool any = false;
++    }
++    if (any_dirty) {
++        ram_addr_t stack_starts[256], stack_lens[256];
++        ram_addr_t *run_starts = stack_starts, *run_lens = stack_lens;
++        size_t nruns = 0, run_cap = ARRAY_SIZE(stack_starts);
++
++        for (unsigned i = 0, j; i < s->npages; i = j) {
++            /* one bitmap scan per physically contiguous run, inside one RAM block: a clear may not cross one (the
++             * guest can map DRAM's last page and the next block's first at consecutive addresses) */
++            ram_addr_t end = gles_ram_block_end(s->pages[i]);
++            for (j = i + 1; j < s->npages && s->pages[j] == s->pages[j - 1] + TARGET_PAGE_SIZE && s->pages[j] < end;
++                 j++) {
++            }
++            bool any = false;
+ 
+-        for (unsigned k = i; k < j; k++) {
+-            size_t page = s->pages[k] >> TARGET_PAGE_BITS;
++            for (unsigned k = i; k < j; k++) {
++                size_t page = s->pages[k] >> TARGET_PAGE_BITS;
+ 
+-            if (!physical_memory_get_dirty_flag(s->pages[k], DIRTY_MEMORY_VGA)) {
++                if (!physical_memory_get_dirty_flag(s->pages[k], DIRTY_MEMORY_VGA)) {
++                    continue;
++                }
++                any = true;
++                if (page >= gles_page_gen_len) {
++                    size_t len = MAX(page + 1, gles_page_gen_len * 2);
++
++                    gles_page_gen = g_renew(uint64_t, gles_page_gen, len);
++                    memset(gles_page_gen + gles_page_gen_len, 0, (len - gles_page_gen_len) * sizeof(uint64_t));
++                    gles_page_gen_len = len;
++                }
++                gles_page_gen[page] = ++gles_gen;
++            }
++            if (!any) {
+                 continue;
+             }
+-            any = true;
+-            if (page >= gles_page_gen_len) {
+-                size_t len = MAX(page + 1, gles_page_gen_len * 2);
+-
+-                gles_page_gen = g_renew(uint64_t, gles_page_gen, len);
+-                memset(gles_page_gen + gles_page_gen_len, 0, (len - gles_page_gen_len) * sizeof(uint64_t));
+-                gles_page_gen_len = len;
++            ram_addr_t rstart = s->pages[i];
++            ram_addr_t rlen = (ram_addr_t)(j - i) * TARGET_PAGE_SIZE;
++            if (physical_memory_test_and_clear_dirty_no_tlb(rstart, rlen,
++                                                            DIRTY_MEMORY_VGA, NULL)) {
++                if (nruns == run_cap) {
++                    size_t new_cap = run_cap * 2;
++                    if (run_starts == stack_starts) {
++                        run_starts = g_new(ram_addr_t, new_cap);
++                        run_lens = g_new(ram_addr_t, new_cap);
++                        memcpy(run_starts, stack_starts, nruns * sizeof(ram_addr_t));
++                        memcpy(run_lens, stack_lens, nruns * sizeof(ram_addr_t));
++                    } else {
++                        run_starts = g_renew(ram_addr_t, run_starts, new_cap);
++                        run_lens = g_renew(ram_addr_t, run_lens, new_cap);
++                    }
++                    run_cap = new_cap;
++                }
++                run_starts[nruns] = rstart;
++                run_lens[nruns] = rlen;
++                nruns++;
+             }
+-            gles_page_gen[page] = ++gles_gen;
+         }
+-        if (!any) {
+-            continue;
++        /* Single batched TLB pass across all dirty runs of this surface */
++        if (nruns > 0) {
++            physical_memory_dirty_runs_cleared(run_starts, run_lens, nruns);
++        }
++        if (run_starts != stack_starts) {
++            g_free(run_starts);
++            g_free(run_lens);
+         }
+-        /* one clear per run: each clear walks every TLB entry to re-arm write tracking */
+-        physical_memory_test_and_clear_dirty(s->pages[i], (ram_addr_t)(j - i) * TARGET_PAGE_SIZE,
+-                                             DIRTY_MEMORY_VGA, NULL);
+     }
+     for (unsigned i = 0; i < s->npages && !changed; i++) {
+         size_t page = s->pages[i] >> TARGET_PAGE_BITS;
+@@ -5727,7 +5791,8 @@ static void gles_trace_surface(CPUState *cpu, const GLESSurface *s,
+ 
+ static int gles_surface_reload(GLESSurface *s)
+ {
+-    g_autofree uint8_t *pixels = g_malloc((size_t)s->width * s->height * gles_surface_pixel_bytes(s->format));
++    uint8_t *pixels = gles_scratch_buf(&gles_up_scratch, &gles_up_scratch_cap,
++                                       (size_t)s->width * s->height * gles_surface_pixel_bytes(s->format));
+ 
+     gles_surface_fetch(s, pixels);
+     return gles_surface_upload(s, s->format, pixels);
+@@ -5820,7 +5885,7 @@ static int64_t gles_bind_surface(CPUState *cpu, const uint32_t *a, uint32_t id)
+                 target, a[1], a[2], w, h, fmt, a[6], a[7]);
+     }
+     GLenum binding = GL_TEXTURE_BINDING_2D;
+-    g_autofree uint8_t *pixels = NULL;
++    uint8_t *pixels = NULL;
+     if (target != GL_TEXTURE_2D) {
+ #if !defined(GLES_HOST_EAGL) || defined(GLES_HOST_ANGLE)
+         if (target != GL_TEXTURE_RECTANGLE_ARB) {
+@@ -5909,7 +5974,8 @@ static int64_t gles_bind_surface(CPUState *cpu, const uint32_t *a, uint32_t id)
+     }
+     gles_surface_changed(surface);              /* what is read next is the current generation */
+ 
+-    pixels = g_malloc((size_t)w * h * gles_surface_pixel_bytes(fmt));
++    pixels = gles_scratch_buf(&gles_up_scratch, &gles_up_scratch_cap,
++                              (size_t)w * h * gles_surface_pixel_bytes(fmt));
+     if (surface->npages) {
+         gles_surface_fetch(surface, pixels);    /* every page was just mapped: no fault can come */
+     } else if (nv12) {
+@@ -6038,7 +6104,7 @@ static int gles_surface_writeback(CPUState *cpu, GLuint texture, GLESSurface *s)
+                 s->format == GLES_SURFACE_LA8_IOS10;
+     unsigned bpp = gles_surface_bpp(s->format);
+     size_t room = (size_t)s->width * s->height * gles_surface_pixel_bytes(s->format);
+-    g_autofree uint8_t *pixels = g_malloc(room);
++    uint8_t *pixels = gles_scratch_buf(&gles_wb_scratch, &gles_wb_scratch_cap, room);
+     GLenum readfmt = bpp == 2 && !rgb555 && !mono ? GL_RGB :
+         s->format == GLES_SURFACE_RGBA32 ? GL_RGBA : GL_BGRA;
+     GLenum readtype = bpp == 2 && !rgb555 && !mono ? GL_UNSIGNED_SHORT_5_6_5 : GL_UNSIGNED_BYTE;
+@@ -6062,7 +6128,7 @@ static int gles_surface_writeback(CPUState *cpu, GLuint texture, GLESSurface *s)
+                                  readfmt, readtype, readbpp, 1, pixels, room);
+     glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, s->target, 0, 0);
+     glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, framebuffer);
+-    if (!read || glGetError() != GL_NO_ERROR) {
++    if (!read || (gles_strict && glGetError() != GL_NO_ERROR)) {
+         gles_refuse("surface:writeback");
+         s->dirty = false;
+         return -1;
+@@ -6147,24 +6213,46 @@ static int gles_surface_writeback(CPUState *cpu, GLuint texture, GLESSurface *s)
+      * surface read-only (5.x SpringBoard's layer surfaces: every store faulted, the
+      * kernel returned without making the page writable, and the frame was dropped).
+      */
+-    for (unsigned row = 0; row < s->height; row++) {
+-        unsigned from = s->window ? s->height - 1 - row : row;
+-        const uint8_t *src = pixels + (size_t)from * s->width * bpp;
+-        if (!s->npages) {
++    if (!s->npages) {
++        for (unsigned row = 0; row < s->height; row++) {
++            unsigned from = s->window ? s->height - 1 - row : row;
++            const uint8_t *src = pixels + (size_t)from * s->width * bpp;
+             if (gles_guest_rw(cpu, s->base + row * s->stride, (uint8_t *)src, s->width * bpp, 1)) return -1;
+-            continue;
+         }
+-        uint64_t off = (s->base & ~TARGET_PAGE_MASK) + (uint64_t)row * s->stride;
+-        for (unsigned done = 0, len = s->width * bpp; done < len;) {
+-            uint64_t at = off + done;
+-            unsigned in = at & ~TARGET_PAGE_MASK, n = MIN(len - done, TARGET_PAGE_SIZE - in);
+-            ram_addr_t ram = s->pages[at >> TARGET_PAGE_BITS] + in;
+-            WITH_RCU_READ_LOCK_GUARD() {
+-                memcpy(qemu_map_ram_ptr(NULL, ram), src + done, n);
++    } else {
++        WITH_RCU_READ_LOCK_GUARD() {
++            for (unsigned row = 0; row < s->height; row++) {
++                unsigned from = s->window ? s->height - 1 - row : row;
++                const uint8_t *src = pixels + (size_t)from * s->width * bpp;
++                uint64_t off = (s->base & ~TARGET_PAGE_MASK) + (uint64_t)row * s->stride;
++                for (unsigned done = 0, len = s->width * bpp; done < len;) {
++                    uint64_t at = off + done;
++                    unsigned in = at & ~TARGET_PAGE_MASK, n = MIN(len - done, TARGET_PAGE_SIZE - in);
++                    ram_addr_t ram = s->pages[at >> TARGET_PAGE_BITS] + in;
++                    memcpy(qemu_map_ram_ptr(NULL, ram), src + done, n);
++                    physical_memory_set_dirty_range(ram, n,
++                        DIRTY_CLIENTS_ALL & ~(1 << DIRTY_MEMORY_VGA));
++                    done += n;
++                }
++            }
++        }
++        /* Bump page generations directly for aliases without triggering a VGA dirty TLB walk. */
++        uint64_t new_gen = ++gles_gen;
++        for (unsigned i = 0; i < s->npages; i++) {
++            size_t page = s->pages[i] >> TARGET_PAGE_BITS;
++            if (page >= gles_page_gen_len) {
++                size_t len = MAX(page + 1, gles_page_gen_len * 2);
++                gles_page_gen = g_renew(uint64_t, gles_page_gen, len);
++                memset(gles_page_gen + gles_page_gen_len, 0,
++                       (len - gles_page_gen_len) * sizeof(uint64_t));
++                gles_page_gen_len = len;
+             }
+-            physical_memory_set_dirty_range(ram, n, DIRTY_CLIENTS_ALL);
+-            done += n;
++            gles_page_gen[page] = new_gen;
+         }
++        s->dirty = false;
++        gles_trace_surface(cpu, s, texture, 0, "writeback", pixels);
++        s->gen = new_gen;
++        return 0;
+     }
+     s->dirty = false;
+     /* Our own write: its aliases see a new generation, this texture already holds it. */
+@@ -6210,16 +6298,33 @@ static bool gles_refresh_surfaces_1(CPUState *cpu)
+ #endif
+     };
+     glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+-    glGetIntegerv(gles_fixed_host() ? GL_MAX_TEXTURE_UNITS : GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &units);
+-    glGetFramebufferAttachmentParameterivEXT(GL_FRAMEBUFFER_EXT,
+-        GL_COLOR_ATTACHMENT0_EXT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE_EXT, &kind);
+-    if (kind == GL_TEXTURE) glGetFramebufferAttachmentParameterivEXT(GL_FRAMEBUFFER_EXT,
+-        GL_COLOR_ATTACHMENT0_EXT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME_EXT, &attachment);
++    if (!gh.max_tex_units) {
++        glGetIntegerv(gles_fixed_host() ? GL_MAX_TEXTURE_UNITS : GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &gh.max_tex_units);
++    }
++    units = gh.max_tex_units;
++    if (gh.bound_framebuffer) {
++        glGetFramebufferAttachmentParameterivEXT(GL_FRAMEBUFFER_EXT,
++            GL_COLOR_ATTACHMENT0_EXT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE_EXT, &kind);
++        if (kind == GL_TEXTURE) glGetFramebufferAttachmentParameterivEXT(GL_FRAMEBUFFER_EXT,
++            GL_COLOR_ATTACHMENT0_EXT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME_EXT, &attachment);
++    }
++    uint8_t mask = gh.tex_units_touched | 1u;
++    GLint cur = active;
+     bool ok = true;
+     for (unsigned unit = 0; unit < GLES_MAX_TEXUNITS && unit < units && ok; unit++) {
+-        glActiveTexture(GL_TEXTURE0 + unit);
++        if (!(mask & (1u << unit))) continue;
++        if (cur != (GLint)(GL_TEXTURE0 + unit)) {
++            glActiveTexture(GL_TEXTURE0 + unit);
++            cur = GL_TEXTURE0 + unit;
++        }
+         for (unsigned t = 0; t < ARRAY_SIZE(targets); t++) {
+             GLint name = 0;
++#ifdef GLES_HOST_ANGLE
++            if (targets[t] == GL_TEXTURE_RECTANGLE_ARB &&
++                (!angle_current || !(angle_current->rect_on_mask & (1u << unit)))) {
++                continue;
++            }
++#endif
+             /* ES1 samples only enabled targets; an ES 2.0 program samples
+              * whatever is bound (no glEnable), so every bound surface counts.
+              * Checking the enable under ES 2.0 left CoreAnimation's in-place
+@@ -6244,7 +6349,9 @@ static bool gles_refresh_surfaces_1(CPUState *cpu)
+             if (gles_bind_surface(cpu, a, 0)) { ok = false; break; }
+         }
+     }
+-    glActiveTexture(active);
++    if (cur != active) {
++        glActiveTexture(active);
++    }
+     return ok;
+ }
+ 
+@@ -9334,6 +9441,9 @@ static int64_t gles_host_call_1(CPUState *cpu, uint32_t slot, uint32_t ctx,
+ 
+     case GLES_SLOT_ACTIVE_TEXTURE:              /* texture */
+         glActiveTexture(a[0]);
++        if (a[0] >= GL_TEXTURE0 && a[0] < GL_TEXTURE0 + GLES_MAX_TEXUNITS) {
++            gh.tex_units_touched |= (uint8_t)(1u << (a[0] - GL_TEXTURE0));
++        }
+         return 0;
+ 
+     case GLES_SLOT_CLIENT_ACTIVE_TEXTURE: {     /* texture */
+diff --git a/hw/arm/ipad1.c b/hw/arm/ipad1.c
+index 728db42..f3cbf26 100644
+--- a/hw/arm/ipad1.c
++++ b/hw/arm/ipad1.c
+@@ -340,6 +340,11 @@ struct IPad1MachineClass {
+     const A4Board *board;
+ };
+ 
++typedef struct {
++    IPad1MachineState *s;
++    int pin;
++} IPad1BtnRelCtx;
++
+ struct IPad1MachineState {
+     MachineState parent;
+     const A4Board *board;
+@@ -395,6 +400,9 @@ struct IPad1MachineState {
+     bool kbd_cmd, kbd_shift;
+     bool btn_hold, btn_home;             /* button-hold/-home properties */
+     int kbd_btn_held[Q_KEY_CODE__MAX];   /* qcode -> 1 + button pin */
++    IPad1BtnRelCtx btn_rel_ctx[4];
++    QEMUTimer *btn_rel_timer[4];         /* minimum pulse hold for instant X11/touch taps */
++    int64_t btn_down_ns[4];              /* QEMU_CLOCK_VIRTUAL timestamp of press */
+     int mtt_x[MT_MAX_FINGERS], mtt_y[MT_MAX_FINGERS];  /* latched per slot */
+     bool mtt_seen[MT_MAX_FINGERS];
+     GuestPasteboard pb;                  /* hw/arm/guest-pasteboard.c */
+@@ -847,6 +855,28 @@ static void ipad1_cpu_reset(void *opaque)
+         a4_dt_edit((uint8_t *)data, image_len, load_pa, bootargs_pa,
+                    &(A4DTEdit){ "usb-ehci-port1", "port-type", usb_port_type, 4 });
+     }
++    /*
++     * When panel= downscales a Retina board (e.g. iPhone 4 640x960 -> 320x480),
++     * switch display-scale to 1x and dot-pitch to 163 PPI so UIKit and
++     * CoreAnimation render natively at 320x480 points (4x fewer pixels).
++     */
++    if (s->panel_w && s->panel_h &&
++        s->panel_w <= 320 && s->panel_h <= 480 && s->board->width >= 640) {
++        static const uint8_t scale1[4] = { 1, 0, 0, 0 };
++        static const uint8_t ppi163[4] = { 163, 0, 0, 0 };
++        size_t ba = bootargs_pa - load_pa;
++
++        a4_dt_edit((uint8_t *)data, image_len, load_pa, bootargs_pa,
++                   &(A4DTEdit){ "chosen", "display-scale", scale1, 4 });
++        a4_dt_edit((uint8_t *)data, image_len, load_pa, bootargs_pa,
++                   &(A4DTEdit){ "clcd", "dot-pitch", ppi163, 4 });
++        if (bootargs_pa >= load_pa && ba + 0x2c <= image_len) {
++            stl_le_p((uint8_t *)data + ba + 0x1c, s->panel_w * 4);
++            stl_le_p((uint8_t *)data + ba + 0x20, s->panel_w);
++            stl_le_p((uint8_t *)data + ba + 0x24, s->panel_h);
++            stl_le_p((uint8_t *)data + ba + 0x28, 32);
++        }
++    }
+     if (address_space_write(&address_space_memory, load_pa,
+                             MEMTXATTRS_UNSPECIFIED, data, image_len) != MEMTX_OK) {
+         error_report("ipad1: cannot stage kboot bundle at 0x%x", load_pa);
+@@ -1116,6 +1146,23 @@ static Notifier ipad1_powerdown_notifier = { .notify = ipad1_powerdown_req };
+  * home/menu, Cmd+- volume down, Cmd+= volume up. A key that pressed a
+  * button always releases it, even if Cmd went up first.
+  */
++#define IPAD1_BTN_COUNT 4
++#define IPAD1_BTN_MIN_HOLD_NS (75 * SCALE_MS)
++
++static void ipad1_btn_rel_tick(void *opaque)
++{
++    IPad1BtnRelCtx *ctx = opaque;
++    IPad1MachineState *s = ctx->s;
++    int pin = ctx->pin;
++
++    for (int k = 0; k < Q_KEY_CODE__MAX; k++) {
++        if (s->kbd_btn_held[k] == pin + 1) {
++            return;
++        }
++    }
++    ipad1_set_button(s, pin, false);
++}
++
+ static void ipad1_kbd_event(DeviceState *dev, QemuConsole *src, InputEvent *evt)
+ {
+     IPad1MachineState *s = IPAD1_MACHINE(qdev_get_machine());
+@@ -1140,7 +1187,7 @@ static void ipad1_kbd_event(DeviceState *dev, QemuConsole *src, InputEvent *evt)
+     }
+     if (!down && s->kbd_btn_held[q]) {
+         pin = s->kbd_btn_held[q] - 1;
+-    } else if (down && s->kbd_cmd) {
++    } else if (down && !s->kbd_btn_held[q] && s->kbd_cmd) {
+         switch (q) {
+         case Q_KEY_CODE_L:     pin = S5L8930_GPIO_BTN_HOLD; break;
+         case Q_KEY_CODE_H:     if (s->kbd_shift) pin = S5L8930_GPIO_BTN_MENU; break;
+@@ -1148,12 +1195,38 @@ static void ipad1_kbd_event(DeviceState *dev, QemuConsole *src, InputEvent *evt)
+         case Q_KEY_CODE_EQUAL: pin = S5L8930_GPIO_BTN_VOLUP; break;
+         default: break;
+         }
++    } else if (down && !s->kbd_btn_held[q]) {
++        /* Direct single-key hardware buttons for Termux:X11 bezel bar & Android Back */
++        switch (q) {
++        case Q_KEY_CODE_HOME:
++        case Q_KEY_CODE_ESC:   pin = S5L8930_GPIO_BTN_MENU; break;
++        case Q_KEY_CODE_END:   pin = S5L8930_GPIO_BTN_HOLD; break;
++        case Q_KEY_CODE_PGUP:  pin = S5L8930_GPIO_BTN_VOLUP; break;
++        case Q_KEY_CODE_PGDN:  pin = S5L8930_GPIO_BTN_VOLDOWN; break;
++        default: break;
++        }
+     }
+     if (pin < 0) {
+         return;
+     }
+     s->kbd_btn_held[q] = down ? pin + 1 : 0;
+-    ipad1_set_button(s, pin, down);
++    if (pin < IPAD1_BTN_COUNT && s->btn_rel_timer[pin]) {
++        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        if (down) {
++            timer_del(s->btn_rel_timer[pin]);
++            s->btn_down_ns[pin] = now;
++            ipad1_set_button(s, pin, true);
++        } else {
++            int64_t target = s->btn_down_ns[pin] + IPAD1_BTN_MIN_HOLD_NS;
++            if (now < target) {
++                timer_mod(s->btn_rel_timer[pin], target);
++            } else {
++                ipad1_set_button(s, pin, false);
++            }
++        }
++    } else {
++        ipad1_set_button(s, pin, down);
++    }
+ }
+ 
+ /* The app bridge's buttons (contrib/ios-app), on the same pins as the chords. */
+@@ -1912,6 +1985,13 @@ static void ipad1_init(MachineState *machine)
+ 
+     s->pwroff_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ipad1_pwroff_tick, s);
+     s->ap_off_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, ipad1_ap_cut, s);
++    for (int b = 0; b < IPAD1_BTN_COUNT; b++) {
++        s->btn_rel_ctx[b].s = s;
++        s->btn_rel_ctx[b].pin = b;
++        s->btn_rel_timer[b] = timer_new_ns(QEMU_CLOCK_VIRTUAL,
++                                           ipad1_btn_rel_tick,
++                                           &s->btn_rel_ctx[b]);
++    }
+     qemu_register_powerdown_notifier(&ipad1_powerdown_notifier);
+     qemu_register_reset(ipad1_cpu_reset, s);
+ }
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index beb14fb..40b6e71 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -125,7 +125,7 @@ arm_common_ss.add(files('boot.c'))
+ # (gles-host-eagl.m). It picks between them on TARGET_OS_IPHONE, so the choice
+ # here is only which framework and which extra file to add. A host with neither
+ # framework gets a stub and the guest's GLES HLE probe fails cleanly.
+-if host_opengl.found() or host_gles.found() or angle_prefix != ''
++if host_opengl.found() or host_gles.found() or angle_prefix != '' or angle_only
+   # Do not put the QEMU source root on the C++ angle-bracket include path:
+   # its VERSION file shadows libc++'s <version> on case-insensitive macOS.
+   pvrtc_lib = static_library('ltm-pvrtc', 'powervr/pvrtc.cpp',
+diff --git a/hw/arm/s5l8930_display.c b/hw/arm/s5l8930_display.c
+index 6601ab9..411c446 100644
+--- a/hw/arm/s5l8930_display.c
++++ b/hw/arm/s5l8930_display.c
+@@ -14,6 +14,7 @@
+  */
+ #include "qemu/osdep.h"
+ #include "qemu/log.h"
++#include "qemu/main-loop.h"
+ #include "qemu/timer.h"
+ #include "hw/core/irq.h"
+ #include "hw/core/qdev-properties.h"
+@@ -107,6 +108,7 @@ struct S5L8930DisplayState {
+     qemu_irq clcd_irq;
+     QemuConsole *con;
+     QEMUTimer *vbl;
++    QEMUBH *present_bh;
+     int64_t next_vbl;        /* the VBL's deadline, QEMU_CLOCK_VIRTUAL */
+     uint64_t fb_base;        /* property: seed iBoot's scanout when nonzero */
+     uint16_t width, height;  /* properties: the board's panel, as iBoot programs it */
+@@ -300,7 +302,7 @@ static const MemoryRegionOps pipe_ops = {
+     .impl.max_access_size = 4,
+ };
+ 
+-static void front_latch(S5L8930DisplayState *s);
++static void front_latch(S5L8930DisplayState *s, bool is_swap);
+ static void clcd_update_irq(S5L8930DisplayState *s);
+ 
+ /*
+@@ -417,37 +419,37 @@ static void vbl_tick(void *opaque)
+      * so this under-counts only that one path -- key it off front-hash if a zoom
+      * animation ever needs measuring. */
+     frame_timeline_record(&s->ftl, s->pipe[0].swap_id, new_frame);
++    bool did_latch = false;
+     if (s->pipe[0].swap_pending) {
+         s->pipe[0].swap_pending = false;
+         s->quiet_vbls = 0;
+         s->swaps++;
+-        front_latch(s);
+-    } else if (++s->quiet_vbls >= QUIET_RELATCH_VBLS) {
++        front_latch(s, true);
++        did_latch = true;
++    } else if (++s->quiet_vbls >= QUIET_RELATCH_VBLS &&
++               ((s->quiet_vbls - QUIET_RELATCH_VBLS) % MAX(s->refresh_hz, 1u)) == 0) {
+         /*
+-         * No swap for a quarter second, yet the buffer can still change:
+-         * with Accessibility > Zoom on, CA stops swapping and the scaler
+-         * writes each magnified frame straight into the scanned-out buffer.
+-         * Real scanout reads memory live, so follow it: re-latch every VBL
+-         * while no swaps come. Swapping clients are latched on their swaps.
++         * No swap for a quarter second: re-latch once per second instead of every
++         * VBL so idle scanout never burns CPU or holds the BQL reading 2.5 MiB
++         * from guest RAM 25-60 times per second on mobile hosts.
+          */
+-        front_latch(s);
++        front_latch(s, false);
++        did_latch = true;
+     }
+     s->pipe[1].swap_pending = false;
+     pipe_frame_end(&s->pipe[0]);
+     pipe_frame_end(&s->pipe[1]);
+     /*
+-     * Paint the latched frame now, at the vsync, when something shows the
+-     * console, as ipod_touch_lcd's refresh_timer_tick does. Left to QEMU's
+-     * 30 ms display refresh, a guest swapping every vsync reached the host
+-     * at under 33 fps, unevenly. display_update returns at once when the
+-     * surface already holds this frame.
++     * Complete frame interrupts and re-arm the VBL timer 100% atomically under
++     * the BQL, then schedule the host console present via bottom-half so SDL2's
++     * BQL-unlocked present runs cleanly at top-level main loop without ever
++     * racing DisplayPipe swap_pending / swap_id or CLCD IRQ state.
+      */
+-    if (s->con && qemu_console_is_visible(s->con)) {
+-        graphic_hw_update(s->con);
+-    }
+-    /* ponytail: the frame is the only CLCD source raised, the one AppleCLCD enables (its LUT and dither updates). */
+     clcd_frame_end(s);
+     vbl_rearm(s);
++    if ((did_latch || s->shown != 1) && s->con && qemu_console_is_visible(s->con)) {
++        qemu_bh_schedule(s->present_bh);
++    }
+ }
+ 
+ /* ---- CLCD timing generator ---------------------------------------------- */
+@@ -926,7 +928,8 @@ static void blend(const UILayer u[2], const bool on[2], const uint8_t *src, unsi
+ 
+         if (base) {
+             memcpy(d, base + (size_t)y * w, w * 4);
+-        } else {
++        } else if (!(on[0] && !u[0].regions && u[0].x0 == 0 && u[0].x1 == w &&
++                     u[0].fmt == 0 && u[0].sw == w && y >= u[0].y0 && y < u[0].y1)) {
+             memset(d, 0, w * 4);
+         }
+         for (int l = 0; l < 2; l++) {
+@@ -941,7 +944,72 @@ static void blend(const UILayer u[2], const bool on[2], const uint8_t *src, unsi
+                 memcpy(d + L->x0, lsrc[l] + (y - L->y0) * layer_row_bytes(L), dw * 4);
+                 continue;
+             }
+-            layer_row(L->fmt, lsrc[l] + (y - L->y0) * layer_row_bytes(L), L->sw, row);
++            const uint32_t *src_row;
++            if (L->fmt == 0) {
++                src_row = (const uint32_t *)(lsrc[l] + (y - L->y0) * layer_row_bytes(L));
++            } else {
++                layer_row(L->fmt, lsrc[l] + (y - L->y0) * layer_row_bytes(L), L->sw, row);
++                src_row = row;
++            }
++            if (!L->regions && L->sw == dw) {
++                /* Fast 1:1 unclipped path with 64-bit opaque fast-skip (CoreAnimation UI1 over UI0). */
++                unsigned x = L->x0, sx = 0;
++                if ((l == 0 && !base) || (!on[0] && !base)) {
++                    memcpy(d + x, src_row, dw * 4);
++                    continue;
++                }
++                while (x + 2 <= L->x1) {
++                    uint64_t p64;
++                    memcpy(&p64, src_row + sx, 8);
++                    if ((p64 & 0xff000000ff000000ULL) == 0xff000000ff000000ULL) {
++                        memcpy(d + x, &p64, 8);
++                        x += 2;
++                        sx += 2;
++                        continue;
++                    }
++                    if ((p64 & 0xff000000ff000000ULL) == 0) {
++                        x += 2;
++                        sx += 2;
++                        continue;
++                    }
++                    for (unsigned k = 0; k < 2; k++, x++, sx++) {
++                        uint32_t t = src_row[sx], a = t >> 24;
++                        if (a == 0xff) {
++                            d[x] = t;
++                        } else if (a) {
++                            uint32_t b = d[x], ia = 255u - a;
++                            uint32_t rb = (((b & 0x00ff00ffu) * ia + 0x007f007fu));
++                            uint32_t g  = (((b & 0x0000ff00u) >> 8) * ia + 127u);
++                            rb = ((rb + 0x00010001u + ((rb >> 8) & 0x00ff00ffu)) >> 8) & 0x00ff00ffu;
++                            g  = ((g + 1u + (g >> 8)) >> 8) << 8;
++                            uint32_t r_sum = MIN((t & 0x00ff0000u) + (rb & 0x00ff0000u), 0x00ff0000u) & 0x00ff0000u;
++                            uint32_t g_sum = MIN((t & 0x0000ff00u) + (g & 0x0000ff00u), 0x0000ff00u) & 0x0000ff00u;
++                            uint32_t b_sum = MIN((t & 0x000000ffu) + (rb & 0x000000ffu), 0x000000ffu);
++                            d[x] = 0xff000000u | r_sum | g_sum | b_sum;
++                        }
++                    }
++                }
++                for (; x < L->x1; x++, sx++) {
++                    uint32_t t = src_row[sx], a = t >> 24;
++                    if (a == 0xff) {
++                        d[x] = t;
++                    } else if (a) {
++                        uint32_t b = d[x], ia = 255u - a;
++                        uint32_t rb = (((b & 0x00ff00ffu) * ia + 0x007f007fu));
++                        uint32_t g  = (((b & 0x0000ff00u) >> 8) * ia + 127u);
++                        rb = ((rb + 0x00010001u + ((rb >> 8) & 0x00ff00ffu)) >> 8) & 0x00ff00ffu;
++                        g  = ((g + 1u + (g >> 8)) >> 8) << 8;
++                        uint32_t r_sum = MIN((t & 0x00ff0000u) + (rb & 0x00ff0000u), 0x00ff0000u) & 0x00ff0000u;
++                        uint32_t g_sum = MIN((t & 0x0000ff00u) + (g & 0x0000ff00u), 0x0000ff00u) & 0x0000ff00u;
++                        uint32_t b_sum = MIN((t & 0x000000ffu) + (rb & 0x000000ffu), 0x000000ffu);
++                        d[x] = 0xff000000u | r_sum | g_sum | b_sum;
++                    }
++                }
++                continue;
++            }
++            if (src_row != row) {
++                memcpy(row, src_row, L->sw * 4);
++            }
+             for (unsigned x = L->x0; x < L->x1; x++) {
+                 unsigned sx = L->sw == dw ? x - L->x0
+                             : (unsigned)((uint64_t)(x - L->x0) * L->sw / dw);
+@@ -965,7 +1033,8 @@ static void blend(const UILayer u[2], const bool on[2], const uint8_t *src, unsi
+                 } else if (a) {
+                     uint32_t b = d[x], ia = 255 - a, o = 0xff000000u;
+                     for (int sh = 0; sh < 24; sh += 8) {
+-                        uint32_t c = ((t >> sh) & 0xff) + (((b >> sh) & 0xff) * ia + 127) / 255;
++                        uint32_t prod = ((b >> sh) & 0xff) * ia + 127u;
++                        uint32_t c = ((t >> sh) & 0xff) + ((prod + 1u + (prod >> 8)) >> 8);
+                         o |= MIN(c, 255u) << sh;
+                     }
+                     d[x] = o;
+@@ -985,14 +1054,15 @@ static bool compose(S5L8930DisplayState *s, unsigned w, unsigned h, uint32_t *ou
+         return false;
+     }
+     if (out) {
+-        g_autofree uint32_t *base = g_new(uint32_t, (size_t)w * h);
+-        bool video = video_compose(s, w, h, base);
++        bool has_video_reg = (s->pipe[0].regs[DP_LAYERS / 4] & 0x400) != 0;
++        g_autofree uint32_t *base = has_video_reg ? g_new(uint32_t, (size_t)w * h) : NULL;
++        bool video = has_video_reg && video_compose(s, w, h, base);
+         layers_fetch(s, u, on);
+         blend(u, on, s->src_next, w, h, out, video ? base : NULL);
+     }
+     return true;
+ }
+-static void front_latch(S5L8930DisplayState *s)
++static void front_latch(S5L8930DisplayState *s, bool is_swap)
+ {
+     unsigned w, h;
+     size_t need;
+@@ -1019,12 +1089,81 @@ static void front_latch(S5L8930DisplayState *s)
+     UILayer u[2];
+     bool on[2];
+     bool valid = layers(s, w, h, u, on, key);
++    bool has_video_reg = valid && ((s->pipe[0].regs[DP_LAYERS / 4] & 0x400) != 0);
++
++    /*
++     * Fast path 1: single full-panel 1:1 BGRA UI0 layer (the common iPhone 4
++     * CoreAnimation swap path: ui0 active, ui1 off). Fetch straight into
++     * front_next, skipping s->src staging copy and blend().
++     */
++    if (is_swap && valid && !has_video_reg && on[0] && !on[1] &&
++        !u[0].regions && u[0].fmt == 0 &&
++        u[0].x0 == 0 && u[0].y0 == 0 && u[0].x1 == w && u[0].y1 == h &&
++        u[0].sw == w && u[0].sh == h) {
++        layer_fetch(s, &u[0], s->front_next);
++        uint8_t *t = s->front;
++        s->front = s->front_next;
++        s->front_next = t;
++        memcpy(s->front_key, key, sizeof(key));
++        s->front_valid = true;
++        s->front_gen++;
++        s->src_len = 0;
++        return;
++    }
++
++    /*
++     * Fast path 2 for active GPU CoreAnimation swaps: UI1 is a full-panel 1:1
++     * BGRA buffer. Fetch ONLY UI1 straight into front_next and check whether
++     * all pixels are opaque (alpha == 0xff); if so, UI0 is completely occluded
++     * so skip fetching UI0 from guest RAM, skip s->src copy, and skip blend().
++     */
++    if (is_swap && valid && !has_video_reg && on[1] &&
++        !u[1].regions && u[1].fmt == 0 &&
++        u[1].x0 == 0 && u[1].y0 == 0 && u[1].x1 == w && u[1].y1 == h &&
++        u[1].sw == w && u[1].sh == h) {
++        layer_fetch(s, &u[1], s->front_next);
++        bool all_opaque = true;
++        const uint64_t *p = (const uint64_t *)s->front_next;
++        size_t n64 = ((size_t)w * h) / 2;
++        uint64_t mask = 0xff000000ff000000ULL;
++        size_t i = 0;
++        for (; i + 4 <= n64; i += 4) {
++            if (((p[i] & p[i + 1] & p[i + 2] & p[i + 3]) & mask) != mask) {
++                all_opaque = false;
++                break;
++            }
++        }
++        if (all_opaque) {
++            for (; i < n64; i++) {
++                if ((p[i] & mask) != mask) {
++                    all_opaque = false;
++                    break;
++                }
++            }
++        }
++        if (all_opaque && (((size_t)w * h) & 1)) {
++            if ((((const uint32_t *)s->front_next)[(size_t)w * h - 1] >> 24) != 0xff) {
++                all_opaque = false;
++            }
++        }
++        if (all_opaque) {
++            uint8_t *t = s->front;
++            s->front = s->front_next;
++            s->front_next = t;
++            memcpy(s->front_key, key, sizeof(key));
++            s->front_valid = true;
++            s->front_gen++;
++            s->src_len = 0;
++            return;
++        }
++    }
++
+     size_t len = valid ? layers_fetch(s, u, on) : 0;
+-    g_autofree uint32_t *base = g_new(uint32_t, (size_t)w * h);
+-    bool video = valid && video_compose(s, w, h, base);
++    g_autofree uint32_t *base = has_video_reg ? g_new(uint32_t, (size_t)w * h) : NULL;
++    bool video = has_video_reg && video_compose(s, w, h, base);
+ 
+-    /* The front was composed from these very layers and bytes. */
+-    if (valid && !video && valid == s->front_valid && !memcmp(key, s->front_key, sizeof(key)) &&
++    /* The front was composed from these very layers and bytes (skip full-buffer memcmp on explicit swaps). */
++    if (!is_swap && valid && !video && valid == s->front_valid && !memcmp(key, s->front_key, sizeof(key)) &&
+         len == s->src_len && !memcmp(u, s->src_layers, sizeof(u)) &&
+         !memcmp(s->src_next, s->src, len)) {
+         return;
+@@ -1037,8 +1176,8 @@ static void front_latch(S5L8930DisplayState *s)
+         memcpy(s->src_layers, u, sizeof(u));
+         blend(u, on, s->src, w, h, (uint32_t *)s->front_next, video ? base : NULL);
+     }
+-    /* Swap in the new picture only when it differs: an unchanged relatch leaves front_gen alone. */
+-    if (valid != s->front_valid || memcmp(key, s->front_key, sizeof(key)) ||
++    /* Swap in the new picture only when it differs (or unconditionally on explicit swap). */
++    if (is_swap || valid != s->front_valid || memcmp(key, s->front_key, sizeof(key)) ||
+         (valid && memcmp(s->front_next, s->front, need))) {
+         uint8_t *t = s->front;
+         s->front = s->front_next;
+@@ -1115,15 +1254,19 @@ static void display_update(void *opaque)
+         s->shown = 0;   /* live layers: drawn every refresh, as they may change without a swap */
+     }
+     s->shown_surface = surface;
+-    for (unsigned y = 0; y < h; y++) {
+-        uint8_t *d = surface_data(surface) + y * surface_stride(surface);
++    if (!img) {
++        memset(surface_data(surface), 0, (size_t)h * surface_stride(surface));
++    } else if (s->gamma_identity && surface_stride(surface) == w * 4) {
++        memcpy(surface_data(surface), img, (size_t)w * h * 4);
++    } else {
++        for (unsigned y = 0; y < h; y++) {
++            uint8_t *d = surface_data(surface) + y * surface_stride(surface);
+ 
+-        if (!img) {
+-            memset(d, 0, w * 4);
+-        } else if (s->gamma_identity) {
+-            memcpy(d, img + (size_t)y * w, w * 4);
+-        } else {
+-            gamma_row(s, img + (size_t)y * w, (uint32_t *)d, w);
++            if (s->gamma_identity) {
++                memcpy(d, img + (size_t)y * w, w * 4);
++            } else {
++                gamma_row(s, img + (size_t)y * w, (uint32_t *)d, w);
++            }
+         }
+     }
+     dpy_gfx_update(s->con, 0, 0, w, h);
+@@ -1200,6 +1343,15 @@ static void s5l8930_display_reset(DeviceState *dev)
+     timer_mod(s->vbl, s->next_vbl);
+ }
+ 
++static void display_present_bh(void *opaque)
++{
++    S5L8930DisplayState *s = opaque;
++
++    if (s->con && qemu_console_is_visible(s->con)) {
++        graphic_hw_update(s->con);
++    }
++}
++
+ static void s5l8930_display_realize(DeviceState *dev, Error **errp)
+ {
+     S5L8930DisplayState *s = S5L8930_DISPLAY(dev);
+@@ -1209,6 +1361,7 @@ static void s5l8930_display_realize(DeviceState *dev, Error **errp)
+         return;
+     }
+     s->vbl = timer_new_ns(QEMU_CLOCK_VIRTUAL, vbl_tick, s);
++    s->present_bh = qemu_bh_new(display_present_bh, s);
+     s->con = graphic_console_init(dev, 0, &display_gfx_ops, s);
+     s->pipe[0].native = s->width << 16 | s->height;
+     s->pipe[0].h5p = s->pipe[1].h5p = s->h5p;
+@@ -1280,7 +1433,7 @@ static int s5l8930_display_post_load(void *opaque, int version_id)
+ {
+     /* The latched frame is host memory and was not saved: take it again
+      * from the restored guest RAM so the panel resumes on a whole frame. */
+-    front_latch(opaque);
++    front_latch(opaque, false);
+     pipes_update_irq(opaque);
+     gamma_update(opaque);
+     clcd_update_irq(opaque);
+diff --git a/hw/scsi/scsi-generic.c b/hw/scsi/scsi-generic.c
+index 5182f92..f7e30ae 100644
+--- a/hw/scsi/scsi-generic.c
++++ b/hw/scsi/scsi-generic.c
+@@ -33,6 +33,12 @@
+ #ifndef MAX_UINT
+ #define MAX_UINT ((unsigned int)-1)
+ #endif
++#ifndef SG_ERR_DRIVER_TIMEOUT
++#define SG_ERR_DRIVER_TIMEOUT 0x06
++#endif
++#ifndef SG_ERR_DRIVER_SENSE
++#define SG_ERR_DRIVER_SENSE 0x08
++#endif
+ 
+ typedef struct SCSIGenericReq {
+     SCSIRequest req;
+diff --git a/include/exec/cputlb.h b/include/exec/cputlb.h
+index e58ab87..81642da 100644
+--- a/include/exec/cputlb.h
++++ b/include/exec/cputlb.h
+@@ -32,8 +32,17 @@ void tlb_unprotect_code(ram_addr_t ram_addr);
+ #endif
+ 
+ #ifndef CONFIG_USER_ONLY
++typedef struct TLBDirtyHostRun {
++    uintptr_t start;
++    uintptr_t length;
++} TLBDirtyHostRun;
++
+ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length);
+ void tlb_reset_dirty_range_all(ram_addr_t start, ram_addr_t length);
++void tlb_reset_dirty_runs(CPUState *cpu, const TLBDirtyHostRun *runs,
++                          size_t nruns, uintptr_t min_start, uintptr_t span);
++void tlb_reset_dirty_runs_all(const ram_addr_t *starts,
++                              const ram_addr_t *lengths, size_t nruns);
+ #endif
+ 
+ /**
+diff --git a/include/scsi/constants.h b/include/scsi/constants.h
+index 717e470..3bf89d8 100644
+--- a/include/scsi/constants.h
++++ b/include/scsi/constants.h
+@@ -180,6 +180,12 @@
+ #define TASK_ABORTED         0x40
+ 
+ #define STATUS_MASK          0x3e
++#ifndef SG_ERR_DRIVER_TIMEOUT
++#define SG_ERR_DRIVER_TIMEOUT 0x06
++#endif
++#ifndef SG_ERR_DRIVER_SENSE
++#define SG_ERR_DRIVER_SENSE   0x08
++#endif
+ 
+ /*
+  *  SENSE KEYS
+diff --git a/include/system/physmem.h b/include/system/physmem.h
+index da91b77..5a21b65 100644
+--- a/include/system/physmem.h
++++ b/include/system/physmem.h
+@@ -38,11 +38,17 @@ uint64_t physical_memory_set_dirty_lebitmap(unsigned long *bitmap,
+                                             ram_addr_t pages);
+ 
+ void physical_memory_dirty_bits_cleared(ram_addr_t start, ram_addr_t length);
++void physical_memory_dirty_runs_cleared(const ram_addr_t *starts,
++                                        const ram_addr_t *lengths, size_t nruns);
+ 
+ uint64_t physical_memory_test_and_clear_dirty(ram_addr_t start,
+                                               ram_addr_t length,
+                                               unsigned client,
+                                               unsigned long *bmap);
++uint64_t physical_memory_test_and_clear_dirty_no_tlb(ram_addr_t start,
++                                                     ram_addr_t length,
++                                                     unsigned client,
++                                                     unsigned long *bmap);
+ 
+ DirtyBitmapSnapshot *
+ physical_memory_snapshot_and_clear_dirty(MemoryRegion *mr, hwaddr offset,
+diff --git a/meson.build b/meson.build
+index 2ec0253..7c4187d 100644
+--- a/meson.build
++++ b/meson.build
+@@ -82,7 +82,7 @@ python = import('python').find_installation()
+ cc = meson.get_compiler('c')
+ all_languages = ['c']
+ # The guest GL executor uses Imagination's reference PVRTC decoder.
+-enable_cpp = host_os in ['windows', 'darwin'] or get_option('ltm_angle_prefix') != '' or get_option('plugins')
++enable_cpp = true
+ if enable_cpp and add_languages('cpp', required: host_os == 'darwin', native: false)
+   all_languages += ['cpp']
+   cxx = meson.get_compiler('cpp')
+@@ -1247,7 +1247,10 @@ host_gles = dependency('appleframeworks',
+ # it builds standalone as the sole GL renderer. It needs ANGLE's headers to build and opens libEGL
+ # and libGLESv2 dynamically at run time (dylib / so / dll).
+ angle_prefix = get_option('ltm_angle_prefix')
+-angle_only = angle_prefix != '' and (get_option('ltm_angle_only') or (not host_opengl.found() and not host_gles.found()))
++system_egl = angle_prefix == '' and not host_opengl.found() and not host_gles.found() and (
++  get_option('ltm_system_egl') or (cc.has_header('EGL/egl.h') and cc.has_header('GLES/gl.h') and cc.has_header('GLES3/gl3.h'))
++)
++angle_only = (angle_prefix != '' and (get_option('ltm_angle_only') or (not host_opengl.found() and not host_gles.found()))) or system_egl
+ host_angle = declare_dependency()
+ if angle_prefix != ''
+   angle_compile_args = ['-DGLES_HOST_WITH_ANGLE=1', '-I' + angle_prefix / 'include']
+@@ -1265,6 +1268,10 @@ if angle_prefix != ''
+   host_angle = declare_dependency(compile_args: angle_compile_args,
+     link_args: angle_link_args,
+     dependencies: angle_deps)
++elif system_egl
++  host_angle = declare_dependency(
++    compile_args: ['-DGLES_HOST_WITH_ANGLE=1', '-DGLES_HOST_ANGLE=1', '-DGLES_HOST_ANGLE_ONLY=1'],
++    dependencies: [cc.find_library('dl', required: false)])
+ endif
+ 
+ vmnet = dependency('appleframeworks', modules: 'vmnet', required: get_option('vmnet'))
+diff --git a/meson_options.txt b/meson_options.txt
+index cc2f7d7..dd447c0 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -395,3 +395,4 @@ option('strict_rust_lints', type: 'boolean', value: false,
+ 
+ option('ltm_angle_prefix', type: 'string', value: '', description: 'ANGLE checkout or prefix to build the ANGLE renderer against')
+ option('ltm_angle_only', type: 'boolean', value: false, description: 'Build with only the ANGLE renderer (no CGL; automatic on non-macOS hosts)')
++option('ltm_system_egl', type: 'boolean', value: false, description: 'Build the EGL/GLES host renderer against system EGL/GLES headers (Linux/Android)')
+diff --git a/migration/migration.c b/migration/migration.c
+index dfc6037..8046259 100644
+--- a/migration/migration.c
++++ b/migration/migration.c
+@@ -3653,7 +3653,7 @@ static void *bg_migration_thread(void *opaque)
+      * Prepare for tracking memory writes with UFFD-WP - populate
+      * RAM pages before protecting.
+      */
+-#ifdef __linux__
++#ifdef CONFIG_LINUX
+     ram_write_tracking_prepare();
+ #endif
+ 
+diff --git a/migration/postcopy-ram.c b/migration/postcopy-ram.c
+index f5ef93f..6fb42a0 100644
+--- a/migration/postcopy-ram.c
++++ b/migration/postcopy-ram.c
+@@ -106,7 +106,7 @@ void postcopy_thread_create(MigrationIncomingState *mis,
+ #include <sys/syscall.h>
+ #endif
+ 
+-#if defined(__linux__) && defined(__NR_userfaultfd) && defined(CONFIG_EVENTFD)
++#if defined(CONFIG_LINUX) && defined(__NR_userfaultfd) && defined(CONFIG_EVENTFD)
+ #include <sys/eventfd.h>
+ #include <linux/userfaultfd.h>
+ 
+diff --git a/migration/ram.c b/migration/ram.c
+index 979751f..5506e03 100644
+--- a/migration/ram.c
++++ b/migration/ram.c
+@@ -66,9 +66,9 @@
+ 
+ #include "hw/core/boards.h" /* for machine_dump_guest_core() */
+ 
+-#if defined(__linux__)
++#if defined(CONFIG_LINUX)
+ #include "qemu/userfaultfd.h"
+-#endif /* defined(__linux__) */
++#endif /* defined(CONFIG_LINUX) */
+ 
+ /***********************************************************/
+ /* ram save/restore */
+@@ -1456,7 +1456,7 @@ static RAMBlock *unqueue_page(RAMState *rs, ram_addr_t *offset)
+     return block;
+ }
+ 
+-#if defined(__linux__)
++#if defined(CONFIG_LINUX)
+ /**
+  * poll_fault_page: try to get next UFFD write fault page and, if pending fault
+  *   is found, return RAM block pointer and page offset
+diff --git a/system/physmem.c b/system/physmem.c
+index a274146..8c2875d 100644
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -883,6 +883,77 @@ void physical_memory_dirty_bits_cleared(ram_addr_t start, ram_addr_t length)
+     }
+ }
+ 
++void tlb_reset_dirty_runs_all(const ram_addr_t *starts,
++                              const ram_addr_t *lengths, size_t nruns)
++{
++    CPUState *cpu;
++    TLBDirtyHostRun stack_runs[256];
++    TLBDirtyHostRun *runs = nruns <= ARRAY_SIZE(stack_runs) ? stack_runs
++                            : g_new(TLBDirtyHostRun, nruns);
++    size_t count = 0;
++
++    assert(tcg_enabled());
++    if (!nruns) {
++        return;
++    }
++
++    RCU_READ_LOCK_GUARD();
++    for (size_t i = 0; i < nruns; i++) {
++        ram_addr_t st = starts[i] & TARGET_PAGE_MASK;
++        ram_addr_t end = TARGET_PAGE_ALIGN(starts[i] + lengths[i]);
++        RAMBlock *block = qemu_get_ram_block(st);
++        uintptr_t hst = (uintptr_t)ramblock_ptr(block, st - block->offset);
++        uintptr_t hlen = (uintptr_t)(end - st);
++
++        /* Insertion sort by host start address */
++        size_t pos = count;
++        while (pos > 0 && runs[pos - 1].start > hst) {
++            runs[pos] = runs[pos - 1];
++            pos--;
++        }
++        runs[pos].start = hst;
++        runs[pos].length = hlen;
++        count++;
++    }
++
++    /* Merge adjacent/overlapping host runs */
++    size_t merged = 0;
++    for (size_t i = 0; i < count; i++) {
++        if (merged > 0 &&
++            runs[i].start <= runs[merged - 1].start + runs[merged - 1].length) {
++            uintptr_t new_end = MAX(runs[merged - 1].start + runs[merged - 1].length,
++                                    runs[i].start + runs[i].length);
++            runs[merged - 1].length = new_end - runs[merged - 1].start;
++        } else {
++            runs[merged++] = runs[i];
++        }
++    }
++
++    uintptr_t min_start = runs[0].start;
++    uintptr_t max_end = runs[merged - 1].start + runs[merged - 1].length;
++    uintptr_t span = max_end - min_start;
++
++    CPU_FOREACH(cpu) {
++        if (merged == 1) {
++            tlb_reset_dirty(cpu, min_start, span);
++        } else {
++            tlb_reset_dirty_runs(cpu, runs, merged, min_start, span);
++        }
++    }
++
++    if (runs != stack_runs) {
++        g_free(runs);
++    }
++}
++
++void physical_memory_dirty_runs_cleared(const ram_addr_t *starts,
++                                        const ram_addr_t *lengths, size_t nruns)
++{
++    if (tcg_enabled() && nruns > 0) {
++        tlb_reset_dirty_runs_all(starts, lengths, nruns);
++    }
++}
++
+ static bool physical_memory_get_dirty(ram_addr_t start, ram_addr_t length,
+                                       unsigned client)
+ {
+@@ -1076,10 +1147,11 @@ void physical_memory_set_dirty_range(ram_addr_t start, ram_addr_t length,
+  * @return:
+  * - Number of dirty guest pages found within [start, start + length).
+  */
+-uint64_t physical_memory_test_and_clear_dirty(ram_addr_t start,
+-                                              ram_addr_t length,
+-                                              unsigned client,
+-                                              unsigned long *bmap)
++static uint64_t physical_memory_test_and_clear_dirty_impl(ram_addr_t start,
++                                                          ram_addr_t length,
++                                                          unsigned client,
++                                                          unsigned long *bmap,
++                                                          bool reset_tlb)
+ {
+     DirtyMemoryBlocks *blocks;
+     unsigned long end, page, start_page;
+@@ -1125,13 +1197,31 @@ uint64_t physical_memory_test_and_clear_dirty(ram_addr_t start,
+         memory_region_clear_dirty_bitmap(ramblock->mr, mr_offset, mr_size);
+     }
+ 
+-    if (num_dirty) {
++    if (num_dirty && reset_tlb) {
+         physical_memory_dirty_bits_cleared(start, length);
+     }
+ 
+     return num_dirty;
+ }
+ 
++uint64_t physical_memory_test_and_clear_dirty(ram_addr_t start,
++                                              ram_addr_t length,
++                                              unsigned client,
++                                              unsigned long *bmap)
++{
++    return physical_memory_test_and_clear_dirty_impl(start, length, client,
++                                                     bmap, true);
++}
++
++uint64_t physical_memory_test_and_clear_dirty_no_tlb(ram_addr_t start,
++                                                     ram_addr_t length,
++                                                     unsigned client,
++                                                     unsigned long *bmap)
++{
++    return physical_memory_test_and_clear_dirty_impl(start, length, client,
++                                                     bmap, false);
++}
++
+ static void physical_memory_clear_dirty_range(ram_addr_t addr, ram_addr_t length)
+ {
+     physical_memory_test_and_clear_dirty(addr, length, DIRTY_MEMORY_MIGRATION, NULL);
+diff --git a/target/arm/tcg/vec_helper.c b/target/arm/tcg/vec_helper.c
+index 91e98d2..8d2c3fe 100644
+--- a/target/arm/tcg/vec_helper.c
++++ b/target/arm/tcg/vec_helper.c
+@@ -25,6 +25,37 @@
+ #include "qemu/int128.h"
+ #include "crypto/clmul.h"
+ #include "vec_internal.h"
++#if defined(__aarch64__) && !defined(HOST_BIG_ENDIAN)
++#include <arm_neon.h>
++
++static inline bool neon_f32x4_ok(float32x4_t v)
++{
++    uint32x4_t u = vreinterpretq_u32_f32(v);
++    uint32x4_t exp = vandq_u32(u, vdupq_n_u32(0x7f800000u));
++    uint32x4_t is_inf_nan = vceqq_u32(exp, vdupq_n_u32(0x7f800000u));
++    uint32x4_t is_sub = vandq_u32(vceqq_u32(exp, vdupq_n_u32(0)),
++                                  vtstq_u32(u, vdupq_n_u32(0x007fffffu)));
++    return vmaxvq_u32(vorrq_u32(is_inf_nan, is_sub)) == 0;
++}
++
++static inline bool neon_f32x2_ok(float32x2_t v)
++{
++    uint32x2_t u = vreinterpret_u32_f32(v);
++    uint32x2_t exp = vand_u32(u, vdup_n_u32(0x7f800000u));
++    uint32x2_t is_inf_nan = vceq_u32(exp, vdup_n_u32(0x7f800000u));
++    uint32x2_t is_sub = vand_u32(vceq_u32(exp, vdup_n_u32(0)),
++                                 vtst_u32(u, vdup_n_u32(0x007fffffu)));
++    return vmaxv_u32(vorr_u32(is_inf_nan, is_sub)) == 0;
++}
++
++static inline bool neon_f32_scalar_ok(float f)
++{
++    uint32_t u;
++    memcpy(&u, &f, sizeof(u));
++    uint32_t e = (u >> 23) & 0xffu;
++    return (e != 0xffu) && (e != 0u || (u << 1) == 0u);
++}
++#endif
+ 
+ /*
+  * Data for expanding active predicate bits to bytes, for byte elements.
+@@ -1457,19 +1488,133 @@ static float32 float32_rsqrts_nf(float32 op1, float32 op2, float_status *stat)
+ 
+ DO_3OP(gvec_fadd_b16, bfloat16_add, float16)
+ DO_3OP(gvec_fadd_h, float16_add, float16)
++#if defined(__aarch64__) && !defined(HOST_BIG_ENDIAN)
++void HELPER(gvec_fadd_s)(void *vd, void *vn, void *vm,
++                         float_status *stat, uint32_t desc)
++{
++    intptr_t i, oprsz = simd_oprsz(desc);
++    if (likely(stat->float_rounding_mode == float_round_nearest_even)) {
++        if (oprsz == 16) {
++            float32x4_t a = vld1q_f32((const float *)vn);
++            float32x4_t b = vld1q_f32((const float *)vm);
++            if (likely(neon_f32x4_ok(a) && neon_f32x4_ok(b))) {
++                float32x4_t r = vaddq_f32(a, b);
++                if (likely(neon_f32x4_ok(r))) {
++                    vst1q_f32((float *)vd, r);
++                    clear_tail(vd, oprsz, simd_maxsz(desc));
++                    return;
++                }
++            }
++        } else if (oprsz == 8) {
++            float32x2_t a = vld1_f32((const float *)vn);
++            float32x2_t b = vld1_f32((const float *)vm);
++            if (likely(neon_f32x2_ok(a) && neon_f32x2_ok(b))) {
++                float32x2_t r = vadd_f32(a, b);
++                if (likely(neon_f32x2_ok(r))) {
++                    vst1_f32((float *)vd, r);
++                    clear_tail(vd, oprsz, simd_maxsz(desc));
++                    return;
++                }
++            }
++        }
++    }
++    float32 *d = vd, *n = vn, *m = vm;
++    for (i = 0; i < oprsz / sizeof(float32); i++) {
++        d[i] = float32_add(n[i], m[i], stat);
++    }
++    clear_tail(d, oprsz, simd_maxsz(desc));
++}
++#else
+ DO_3OP(gvec_fadd_s, float32_add, float32)
++#endif
+ DO_3OP(gvec_fadd_d, float64_add, float64)
+ DO_3OP(gvec_bfadd, bfloat16_add, bfloat16)
+ 
+ DO_3OP(gvec_fsub_b16, bfloat16_sub, float16)
+ DO_3OP(gvec_fsub_h, float16_sub, float16)
++#if defined(__aarch64__) && !defined(HOST_BIG_ENDIAN)
++void HELPER(gvec_fsub_s)(void *vd, void *vn, void *vm,
++                         float_status *stat, uint32_t desc)
++{
++    intptr_t i, oprsz = simd_oprsz(desc);
++    if (likely(stat->float_rounding_mode == float_round_nearest_even)) {
++        if (oprsz == 16) {
++            float32x4_t a = vld1q_f32((const float *)vn);
++            float32x4_t b = vld1q_f32((const float *)vm);
++            if (likely(neon_f32x4_ok(a) && neon_f32x4_ok(b))) {
++                float32x4_t r = vsubq_f32(a, b);
++                if (likely(neon_f32x4_ok(r))) {
++                    vst1q_f32((float *)vd, r);
++                    clear_tail(vd, oprsz, simd_maxsz(desc));
++                    return;
++                }
++            }
++        } else if (oprsz == 8) {
++            float32x2_t a = vld1_f32((const float *)vn);
++            float32x2_t b = vld1_f32((const float *)vm);
++            if (likely(neon_f32x2_ok(a) && neon_f32x2_ok(b))) {
++                float32x2_t r = vsub_f32(a, b);
++                if (likely(neon_f32x2_ok(r))) {
++                    vst1_f32((float *)vd, r);
++                    clear_tail(vd, oprsz, simd_maxsz(desc));
++                    return;
++                }
++            }
++        }
++    }
++    float32 *d = vd, *n = vn, *m = vm;
++    for (i = 0; i < oprsz / sizeof(float32); i++) {
++        d[i] = float32_sub(n[i], m[i], stat);
++    }
++    clear_tail(d, oprsz, simd_maxsz(desc));
++}
++#else
+ DO_3OP(gvec_fsub_s, float32_sub, float32)
++#endif
+ DO_3OP(gvec_fsub_d, float64_sub, float64)
+ DO_3OP(gvec_bfsub, bfloat16_sub, bfloat16)
+ 
+ DO_3OP(gvec_fmul_b16, bfloat16_mul, float16)
+ DO_3OP(gvec_fmul_h, float16_mul, float16)
++#if defined(__aarch64__) && !defined(HOST_BIG_ENDIAN)
++void HELPER(gvec_fmul_s)(void *vd, void *vn, void *vm,
++                         float_status *stat, uint32_t desc)
++{
++    intptr_t i, oprsz = simd_oprsz(desc);
++    if (likely(stat->float_rounding_mode == float_round_nearest_even)) {
++        if (oprsz == 16) {
++            float32x4_t a = vld1q_f32((const float *)vn);
++            float32x4_t b = vld1q_f32((const float *)vm);
++            if (likely(neon_f32x4_ok(a) && neon_f32x4_ok(b))) {
++                float32x4_t r = vmulq_f32(a, b);
++                if (likely(neon_f32x4_ok(r))) {
++                    vst1q_f32((float *)vd, r);
++                    clear_tail(vd, oprsz, simd_maxsz(desc));
++                    return;
++                }
++            }
++        } else if (oprsz == 8) {
++            float32x2_t a = vld1_f32((const float *)vn);
++            float32x2_t b = vld1_f32((const float *)vm);
++            if (likely(neon_f32x2_ok(a) && neon_f32x2_ok(b))) {
++                float32x2_t r = vmul_f32(a, b);
++                if (likely(neon_f32x2_ok(r))) {
++                    vst1_f32((float *)vd, r);
++                    clear_tail(vd, oprsz, simd_maxsz(desc));
++                    return;
++                }
++            }
++        }
++    }
++    float32 *d = vd, *n = vn, *m = vm;
++    for (i = 0; i < oprsz / sizeof(float32); i++) {
++        d[i] = float32_mul(n[i], m[i], stat);
++    }
++    clear_tail(d, oprsz, simd_maxsz(desc));
++}
++#else
+ DO_3OP(gvec_fmul_s, float32_mul, float32)
++#endif
+ DO_3OP(gvec_fmul_d, float64_mul, float64)
+ 
+ DO_3OP(gvec_ftsmul_h, float16_ftsmul, float16)
+@@ -1637,10 +1782,102 @@ void HELPER(NAME)(void *vd, void *vn, void *vm,                            \
+ }
+ 
+ DO_MULADD(gvec_fmla_nf_h, float16_muladd_nf, float16)
++#if defined(__aarch64__) && !defined(HOST_BIG_ENDIAN)
++void HELPER(gvec_fmla_nf_s)(void *vd, void *vn, void *vm,
++                            float_status *stat, uint32_t desc)
++{
++    intptr_t i, oprsz = simd_oprsz(desc);
++    if (likely(stat->float_rounding_mode == float_round_nearest_even)) {
++        if (oprsz == 16) {
++            float32x4_t a = vld1q_f32((const float *)vd);
++            float32x4_t b = vld1q_f32((const float *)vn);
++            float32x4_t c = vld1q_f32((const float *)vm);
++            if (likely(neon_f32x4_ok(a) && neon_f32x4_ok(b) && neon_f32x4_ok(c))) {
++                float32x4_t p = vmulq_f32(b, c);
++                if (likely(neon_f32x4_ok(p))) {
++                    float32x4_t r = vaddq_f32(a, p);
++                    if (likely(neon_f32x4_ok(r))) {
++                        vst1q_f32((float *)vd, r);
++                        clear_tail(vd, oprsz, simd_maxsz(desc));
++                        return;
++                    }
++                }
++            }
++        } else if (oprsz == 8) {
++            float32x2_t a = vld1_f32((const float *)vd);
++            float32x2_t b = vld1_f32((const float *)vn);
++            float32x2_t c = vld1_f32((const float *)vm);
++            if (likely(neon_f32x2_ok(a) && neon_f32x2_ok(b) && neon_f32x2_ok(c))) {
++                float32x2_t p = vmul_f32(b, c);
++                if (likely(neon_f32x2_ok(p))) {
++                    float32x2_t r = vadd_f32(a, p);
++                    if (likely(neon_f32x2_ok(r))) {
++                        vst1_f32((float *)vd, r);
++                        clear_tail(vd, oprsz, simd_maxsz(desc));
++                        return;
++                    }
++                }
++            }
++        }
++    }
++    float32 *d = vd, *n = vn, *m = vm;
++    for (i = 0; i < oprsz / sizeof(float32); i++) {
++        d[i] = float32_muladd_nf(d[i], n[i], m[i], stat);
++    }
++    clear_tail(d, oprsz, simd_maxsz(desc));
++}
++#else
+ DO_MULADD(gvec_fmla_nf_s, float32_muladd_nf, float32)
++#endif
+ 
+ DO_MULADD(gvec_fmls_nf_h, float16_mulsub_nf, float16)
++#if defined(__aarch64__) && !defined(HOST_BIG_ENDIAN)
++void HELPER(gvec_fmls_nf_s)(void *vd, void *vn, void *vm,
++                            float_status *stat, uint32_t desc)
++{
++    intptr_t i, oprsz = simd_oprsz(desc);
++    if (likely(stat->float_rounding_mode == float_round_nearest_even)) {
++        if (oprsz == 16) {
++            float32x4_t a = vld1q_f32((const float *)vd);
++            float32x4_t b = vld1q_f32((const float *)vn);
++            float32x4_t c = vld1q_f32((const float *)vm);
++            if (likely(neon_f32x4_ok(a) && neon_f32x4_ok(b) && neon_f32x4_ok(c))) {
++                float32x4_t p = vmulq_f32(b, c);
++                if (likely(neon_f32x4_ok(p))) {
++                    float32x4_t r = vsubq_f32(a, p);
++                    if (likely(neon_f32x4_ok(r))) {
++                        vst1q_f32((float *)vd, r);
++                        clear_tail(vd, oprsz, simd_maxsz(desc));
++                        return;
++                    }
++                }
++            }
++        } else if (oprsz == 8) {
++            float32x2_t a = vld1_f32((const float *)vd);
++            float32x2_t b = vld1_f32((const float *)vn);
++            float32x2_t c = vld1_f32((const float *)vm);
++            if (likely(neon_f32x2_ok(a) && neon_f32x2_ok(b) && neon_f32x2_ok(c))) {
++                float32x2_t p = vmul_f32(b, c);
++                if (likely(neon_f32x2_ok(p))) {
++                    float32x2_t r = vsub_f32(a, p);
++                    if (likely(neon_f32x2_ok(r))) {
++                        vst1_f32((float *)vd, r);
++                        clear_tail(vd, oprsz, simd_maxsz(desc));
++                        return;
++                    }
++                }
++            }
++        }
++    }
++    float32 *d = vd, *n = vn, *m = vm;
++    for (i = 0; i < oprsz / sizeof(float32); i++) {
++        d[i] = float32_mulsub_nf(d[i], n[i], m[i], stat);
++    }
++    clear_tail(d, oprsz, simd_maxsz(desc));
++}
++#else
+ DO_MULADD(gvec_fmls_nf_s, float32_mulsub_nf, float32)
++#endif
+ 
+ DO_MULADD(gvec_vfma_h, float16_muladd_f, float16)
+ DO_MULADD(gvec_vfma_s, float32_muladd_f, float32)
+@@ -1715,7 +1952,51 @@ DO_MLA_IDX(gvec_mls_idx_d, uint64_t, -, H8)
+ 
+ DO_FMUL_IDX(gvec_fmul_idx_b16, nop, bfloat16_mul, float16, H2)
+ DO_FMUL_IDX(gvec_fmul_idx_h, nop, float16_mul, float16, H2)
++#if defined(__aarch64__) && !defined(HOST_BIG_ENDIAN)
++void HELPER(gvec_fmul_idx_s)(void *vd, void *vn, void *vm,
++                             float_status *stat, uint32_t desc)
++{
++    intptr_t i, j, oprsz = simd_oprsz(desc);
++    intptr_t idx = simd_data(desc);
++    if (likely(stat->float_rounding_mode == float_round_nearest_even)) {
++        float mm = ((const float *)vm)[idx];
++        if (likely(neon_f32_scalar_ok(mm))) {
++            if (oprsz == 16) {
++                float32x4_t a = vld1q_f32((const float *)vn);
++                if (likely(neon_f32x4_ok(a))) {
++                    float32x4_t r = vmulq_n_f32(a, mm);
++                    if (likely(neon_f32x4_ok(r))) {
++                        vst1q_f32((float *)vd, r);
++                        clear_tail(vd, oprsz, simd_maxsz(desc));
++                        return;
++                    }
++                }
++            } else if (oprsz == 8) {
++                float32x2_t a = vld1_f32((const float *)vn);
++                if (likely(neon_f32x2_ok(a))) {
++                    float32x2_t r = vmul_n_f32(a, mm);
++                    if (likely(neon_f32x2_ok(r))) {
++                        vst1_f32((float *)vd, r);
++                        clear_tail(vd, oprsz, simd_maxsz(desc));
++                        return;
++                    }
++                }
++            }
++        }
++    }
++    intptr_t segment = MIN(16, oprsz) / sizeof(float32);
++    float32 *d = vd, *n = vn, *m = vm;
++    for (i = 0; i < oprsz / sizeof(float32); i += segment) {
++        float32 mm = m[H4(i + idx)];
++        for (j = 0; j < segment; j++) {
++            d[i + j] = float32_mul(n[i + j], mm, stat);
++        }
++    }
++    clear_tail(d, oprsz, simd_maxsz(desc));
++}
++#else
+ DO_FMUL_IDX(gvec_fmul_idx_s, nop, float32_mul, float32, H4)
++#endif
+ DO_FMUL_IDX(gvec_fmul_idx_d, nop, float64_mul, float64, H8)
+ 
+ #undef nop
+@@ -1725,9 +2006,113 @@ DO_FMUL_IDX(gvec_fmul_idx_d, nop, float64_mul, float64, H8)
+  * the fused ops below they assume accumulate both from and into Vd.
+  */
+ DO_FMUL_IDX(gvec_fmla_nf_idx_h, float16_add, float16_mul, float16, H2)
++#if defined(__aarch64__) && !defined(HOST_BIG_ENDIAN)
++void HELPER(gvec_fmla_nf_idx_s)(void *vd, void *vn, void *vm,
++                                float_status *stat, uint32_t desc)
++{
++    intptr_t i, j, oprsz = simd_oprsz(desc);
++    intptr_t idx = simd_data(desc);
++    if (likely(stat->float_rounding_mode == float_round_nearest_even)) {
++        float mm = ((const float *)vm)[idx];
++        if (likely(neon_f32_scalar_ok(mm))) {
++            if (oprsz == 16) {
++                float32x4_t a = vld1q_f32((const float *)vd);
++                float32x4_t b = vld1q_f32((const float *)vn);
++                if (likely(neon_f32x4_ok(a) && neon_f32x4_ok(b))) {
++                    float32x4_t p = vmulq_n_f32(b, mm);
++                    if (likely(neon_f32x4_ok(p))) {
++                        float32x4_t r = vaddq_f32(a, p);
++                        if (likely(neon_f32x4_ok(r))) {
++                            vst1q_f32((float *)vd, r);
++                            clear_tail(vd, oprsz, simd_maxsz(desc));
++                            return;
++                        }
++                    }
++                }
++            } else if (oprsz == 8) {
++                float32x2_t a = vld1_f32((const float *)vd);
++                float32x2_t b = vld1_f32((const float *)vn);
++                if (likely(neon_f32x2_ok(a) && neon_f32x2_ok(b))) {
++                    float32x2_t p = vmul_n_f32(b, mm);
++                    if (likely(neon_f32x2_ok(p))) {
++                        float32x2_t r = vadd_f32(a, p);
++                        if (likely(neon_f32x2_ok(r))) {
++                            vst1_f32((float *)vd, r);
++                            clear_tail(vd, oprsz, simd_maxsz(desc));
++                            return;
++                        }
++                    }
++                }
++            }
++        }
++    }
++    intptr_t segment = MIN(16, oprsz) / sizeof(float32);
++    float32 *d = vd, *n = vn, *m = vm;
++    for (i = 0; i < oprsz / sizeof(float32); i += segment) {
++        float32 mm = m[H4(i + idx)];
++        for (j = 0; j < segment; j++) {
++            d[i + j] = float32_add(d[i + j], float32_mul(n[i + j], mm, stat), stat);
++        }
++    }
++    clear_tail(d, oprsz, simd_maxsz(desc));
++}
++#else
+ DO_FMUL_IDX(gvec_fmla_nf_idx_s, float32_add, float32_mul, float32, H4)
++#endif
+ DO_FMUL_IDX(gvec_fmls_nf_idx_h, float16_sub, float16_mul, float16, H2)
++#if defined(__aarch64__) && !defined(HOST_BIG_ENDIAN)
++void HELPER(gvec_fmls_nf_idx_s)(void *vd, void *vn, void *vm,
++                                float_status *stat, uint32_t desc)
++{
++    intptr_t i, j, oprsz = simd_oprsz(desc);
++    intptr_t idx = simd_data(desc);
++    if (likely(stat->float_rounding_mode == float_round_nearest_even)) {
++        float mm = ((const float *)vm)[idx];
++        if (likely(neon_f32_scalar_ok(mm))) {
++            if (oprsz == 16) {
++                float32x4_t a = vld1q_f32((const float *)vd);
++                float32x4_t b = vld1q_f32((const float *)vn);
++                if (likely(neon_f32x4_ok(a) && neon_f32x4_ok(b))) {
++                    float32x4_t p = vmulq_n_f32(b, mm);
++                    if (likely(neon_f32x4_ok(p))) {
++                        float32x4_t r = vsubq_f32(a, p);
++                        if (likely(neon_f32x4_ok(r))) {
++                            vst1q_f32((float *)vd, r);
++                            clear_tail(vd, oprsz, simd_maxsz(desc));
++                            return;
++                        }
++                    }
++                }
++            } else if (oprsz == 8) {
++                float32x2_t a = vld1_f32((const float *)vd);
++                float32x2_t b = vld1_f32((const float *)vn);
++                if (likely(neon_f32x2_ok(a) && neon_f32x2_ok(b))) {
++                    float32x2_t p = vmul_n_f32(b, mm);
++                    if (likely(neon_f32x2_ok(p))) {
++                        float32x2_t r = vsub_f32(a, p);
++                        if (likely(neon_f32x2_ok(r))) {
++                            vst1_f32((float *)vd, r);
++                            clear_tail(vd, oprsz, simd_maxsz(desc));
++                            return;
++                        }
++                    }
++                }
++            }
++        }
++    }
++    intptr_t segment = MIN(16, oprsz) / sizeof(float32);
++    float32 *d = vd, *n = vn, *m = vm;
++    for (i = 0; i < oprsz / sizeof(float32); i += segment) {
++        float32 mm = m[H4(i + idx)];
++        for (j = 0; j < segment; j++) {
++            d[i + j] = float32_sub(d[i + j], float32_mul(n[i + j], mm, stat), stat);
++        }
++    }
++    clear_tail(d, oprsz, simd_maxsz(desc));
++}
++#else
+ DO_FMUL_IDX(gvec_fmls_nf_idx_s, float32_sub, float32_mul, float32, H4)
++#endif
+ 
+ #define DO_FMLA_IDX(NAME, TYPE, H, NEGX, NEGF)                             \
+ void HELPER(NAME)(void *vd, void *vn, void *vm, void *va,                  \
+diff --git a/ui/sdl2-2d.c b/ui/sdl2-2d.c
+index 7305238..72f472a 100644
+--- a/ui/sdl2-2d.c
++++ b/ui/sdl2-2d.c
+@@ -24,6 +24,8 @@
+ /* Ported SDL 1.2 code to 2.0 by Dave Airlie. */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/main-loop.h"
++#include "system/runstate.h"
+ #include "ui/console.h"
+ #include "ui/input.h"
+ #include "ui/sdl2.h"
+@@ -48,12 +50,20 @@ void sdl2_2d_update(DisplayChangeListener *dcl,
+     rect.w = w;
+     rect.h = h;
+ 
+-    SDL_UpdateTexture(scon->texture, &rect,
+-                      surface_data(surf) + surface_data_offset,
+-                      surface_stride(surf));
+-    SDL_RenderClear(scon->real_renderer);
+-    SDL_RenderCopy(scon->real_renderer, scon->texture, NULL, NULL);
+-    SDL_RenderPresent(scon->real_renderer);
++    {
++        bool had_bql = runstate_is_running() && bql_locked();
++        if (had_bql) {
++            bql_unlock();
++        }
++        SDL_UpdateTexture(scon->texture, &rect,
++                          surface_data(surf) + surface_data_offset,
++                          surface_stride(surf));
++        SDL_RenderCopy(scon->real_renderer, scon->texture, NULL, NULL);
++        SDL_RenderPresent(scon->real_renderer);
++        if (had_bql) {
++            bql_lock();
++        }
++    }
+ }
+ 
+ void sdl2_2d_switch(DisplayChangeListener *dcl,
+@@ -129,8 +139,8 @@ void sdl2_2d_refresh(DisplayChangeListener *dcl)
+     struct sdl2_console *scon = container_of(dcl, struct sdl2_console, dcl);
+ 
+     assert(!scon->opengl);
+-    graphic_hw_update(dcl->con);
+     sdl2_poll_events(scon);
++    graphic_hw_update(dcl->con);
+ }
+ 
+ void sdl2_2d_redraw(struct sdl2_console *scon)
+diff --git a/ui/sdl2-input.c b/ui/sdl2-input.c
+index 2286df4..ef15e74 100644
+--- a/ui/sdl2-input.c
++++ b/ui/sdl2-input.c
+@@ -39,6 +39,16 @@ void sdl2_process_key(struct sdl2_console *scon,
+         return;
+     }
+     qcode = qemu_input_map_usb_to_qcode[ev->keysym.scancode];
++    if (qcode == Q_KEY_CODE_UNMAPPED) {
++        switch (ev->keysym.sym) {
++        case SDLK_HOME:     qcode = Q_KEY_CODE_HOME; break;
++        case SDLK_END:      qcode = Q_KEY_CODE_END; break;
++        case SDLK_PAGEUP:   qcode = Q_KEY_CODE_PGUP; break;
++        case SDLK_PAGEDOWN: qcode = Q_KEY_CODE_PGDN; break;
++        case SDLK_ESCAPE:   qcode = Q_KEY_CODE_ESC; break;
++        default: break;
++        }
++    }
+     trace_sdl2_process_key(ev->keysym.scancode, qcode,
+                            ev->type == SDL_KEYDOWN ? "down" : "up");
+     qkbd_state_key_event(scon->kbd, qcode, ev->type == SDL_KEYDOWN);
+diff --git a/ui/sdl2.c b/ui/sdl2.c
+index eccc5b0..5948f5e 100644
+--- a/ui/sdl2.c
++++ b/ui/sdl2.c
+@@ -554,6 +554,10 @@ static void handle_mousebutton(SDL_Event *ev)
+         }
+     } else {
+         if (ev->type == SDL_MOUSEBUTTONDOWN) {
++            if (scon->real_window &&
++                !(SDL_GetWindowFlags(scon->real_window) & SDL_WINDOW_INPUT_FOCUS)) {
++                SDL_RaiseWindow(scon->real_window);
++            }
+             buttonstate |= SDL_BUTTON(bev->button);
+         } else {
+             buttonstate &= ~SDL_BUTTON(bev->button);
+@@ -634,7 +638,7 @@ static void handle_windowevent(SDL_Event *ev)
+         }
+         break;
+     case SDL_WINDOWEVENT_RESTORED:
+-        update_displaychangelistener(&scon->dcl, GUI_REFRESH_INTERVAL_DEFAULT);
++        update_displaychangelistener(&scon->dcl, 12);
+         break;
+     case SDL_WINDOWEVENT_MINIMIZED:
+         update_displaychangelistener(&scon->dcl, 500);
+@@ -721,7 +725,7 @@ void sdl2_poll_events(struct sdl2_console *scon)
+         if (scon->idle_counter < SDL2_MAX_IDLE_COUNT) {
+             scon->idle_counter++;
+             if (scon->idle_counter >= SDL2_MAX_IDLE_COUNT) {
+-                scon->dcl.update_interval = GUI_REFRESH_INTERVAL_DEFAULT;
++                scon->dcl.update_interval = 16;
+             }
+         }
+     } else {
+diff --git a/util/oslib-posix.c b/util/oslib-posix.c
+index 297c4e2..bac87a3 100644
+--- a/util/oslib-posix.c
++++ b/util/oslib-posix.c
+@@ -48,7 +48,7 @@
+ __thread int qemu_jit_state;
+ #endif
+ 
+-#ifdef CONFIG_LINUX
++#if defined(CONFIG_LINUX) || defined(__linux__)
+ #include <sys/syscall.h>
+ #endif
+ 
+@@ -917,7 +917,7 @@ static bool qemu_close_all_open_fd_close_range(const int *skip,
+                                                unsigned int nskip,
+                                                int open_max)
+ {
+-#ifdef CONFIG_CLOSE_RANGE
++#if defined(CONFIG_CLOSE_RANGE) && !defined(__ANDROID__)
+     int max_fd = open_max - 1;
+     int first = 0, last;
+     unsigned int cur_skip = 0;
+@@ -1011,6 +1011,23 @@ int qemu_shm_alloc(size_t size, Error **errp)
+      *   For  portable  use,  a shared  memory  object should be identified
+      *   by a name of the form /somename;"
+      */
++#ifdef __ANDROID__
++    {
++        const char *tmp = getenv("TMPDIR");
++        if (!tmp || !tmp[0]) {
++            tmp = "/data/data/com.termux/files/usr/tmp";
++        }
++        g_string_printf(shm_name, "%s/qemu-" FMT_pid "-shm-%d", tmp, getpid(),
++                        cur_sequence);
++        fd = open(shm_name->str, oflag | O_CLOEXEC, 0600);
++        if (fd < 0) {
++            error_setg_errno(errp, errno,
++                             "failed to create Android shared memory file");
++            return -1;
++        }
++        unlink(shm_name->str);
++    }
++#else
+     g_string_printf(shm_name, "/qemu-" FMT_pid "-shm-%d", getpid(),
+                     cur_sequence);
+ 
+@@ -1027,6 +1044,7 @@ int qemu_shm_alloc(size_t size, Error **errp)
+      * there are file descriptors pointing to it.
+      */
+     shm_unlink(shm_name->str);
++#endif
+ 
+     if (ftruncate(fd, size) == -1) {
+         error_setg_errno(errp, errno,
