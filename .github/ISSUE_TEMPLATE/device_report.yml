@@ -1,0 +1,17 @@
+name: Device compatibility / benchmark report
+description: Share measured FPS, snapshot resume time, and quirks on another Android device.
+body:
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Device hardware & OS
+      description: Model, SoC (CPU/GPU), RAM, Android version / custom ROM, and Mesa/Adreno/Mali driver info.
+    validations:
+      required: true
+  - type: textarea
+    id: benchmarks
+    attributes:
+      label: Measured results
+      description: Home screen swipe FPS, Settings scroll FPS, snapshot resume time, and any required script adjustments.
+    validations:
+      required: true

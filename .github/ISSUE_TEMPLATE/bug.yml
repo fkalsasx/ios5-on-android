@@ -1,0 +1,20 @@
+name: Bug report
+description: Report a patch build failure, Termux script issue, or runtime regression.
+body:
+  - type: markdown
+    attributes:
+      value: Do not upload or request Apple IPSW files, firmware dumps, or copyrighted binaries.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: Describe the issue, exact command run, and relevant terminal output or log lines.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Device and Termux environment
+      description: Phone model, SoC/GPU, Android/ROM version, Termux & Termux:X11 versions, and patch/script version.
+    validations:
+      required: true
